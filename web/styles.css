@@ -91,6 +91,9 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 
 /* Bot avatar: a soft "Squish" robot with a visor */
 .avatar { display: block; flex-shrink: 0; }
+/* Animated avatars (Open Bot Avatar) */
+.avatar.animated svg { width: 100%; height: 100%; stroke: none; display: block; }
+.avatar.ring { transform: scale(.88); filter: drop-shadow(2px 0 #1f1f1f) drop-shadow(-2px 0 #1f1f1f) drop-shadow(0 2px #1f1f1f) drop-shadow(0 -2px #1f1f1f) drop-shadow(1.5px 0 #8a8a8a) drop-shadow(-1.5px 0 #8a8a8a) drop-shadow(0 1.5px #8a8a8a) drop-shadow(0 -1.5px #8a8a8a); }
 
 /* Chat */
 .chat { flex: 1; display: flex; flex-direction: column; position: relative; min-width: 0; }
@@ -241,8 +244,9 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 .nb-input { width: 100%; height: 50px; background: transparent; border: 1px solid #2f2f2f; border-radius: 14px; padding: 0 16px; font: inherit; font-size: 17px; text-align: center; color: var(--text); outline: none; margin-bottom: 34px; }
 .nb-input:focus { border-color: #444; }
 .nb-input::placeholder { color: #8a8a8a; }
-.nb-shapes { display: flex; flex-wrap: wrap; justify-content: center; gap: 24px 32px; width: 460px; max-width: 100%; margin-bottom: 44px; }
-.nb-shape { width: 64px; height: 64px; display: grid; place-items: center; border-radius: 14px; transition: transform .12s; }
+.nb-shapes { display: flex; flex-wrap: wrap; justify-content: center; gap: 16px 18px; width: 510px; max-width: 100%; margin-bottom: 26px; }
+.nb-group { text-align: center; font-size: 13.5px; color: var(--text-faint); margin-bottom: 12px; }
+.nb-shape { width: 56px; height: 56px; display: grid; place-items: center; border-radius: 14px; transition: transform .12s; }
 .nb-shape:hover { transform: scale(1.08); }
 .nb-colors { display: flex; flex-wrap: wrap; justify-content: center; gap: 22px 22px; width: 340px; max-width: 100%; }
 .nb-color { width: 34px; height: 34px; border-radius: 50%; outline: 2px solid transparent; outline-offset: 5px; }
@@ -296,6 +300,12 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 .d-text { flex: 1; min-width: 0; }
 .d-sub { color: var(--text-dim); font-size: 14.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .d-empty { color: var(--text-faint); font-size: 15px; }
+.d-avatar { padding: 14px 12px 16px; }
+.d-avatar .nb-group { margin-bottom: 6px; }
+.d-avatar .nb-shapes { gap: 6px 4px; margin-bottom: 14px; }
+.d-avatar .nb-shape { width: 42px; height: 42px; }
+.d-avatar .nb-colors { width: auto; gap: 10px; }
+.d-avatar .nb-color { width: 20px; height: 20px; outline-offset: 3px; }
 .d-danger, .d-danger svg { color: #f08a8a !important; }
 .d-computer { padding: 12px 12px 12px 16px; }
 .d-screen { width: 104px; height: 64px; border-radius: 10px; background: linear-gradient(135deg, #2c2c2c, #1d1d1d); display: grid; place-items: center; position: relative; }

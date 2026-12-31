@@ -30,7 +30,11 @@ static PASSWORD: OnceLock<String> = OnceLock::new();
 static WEB_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
 
 const COLORS: [&str; 11] = ["#f5f5f5", "#9a6b3f", "#e5484d", "#e8702e", "#e9a23b", "#4cc06a", "#4fb5a5", "#3b82f6", "#8b5cf6", "#e64a9c", "#7a7a7a"];
-const SHAPES: [&str; 12] = ["waddle", "drop", "cloud", "bean", "onigiri", "peanut", "pebble", "square", "jelly", "gem", "gear", "heart"];
+const SHAPES: [&str; 19] = [
+    "waddle", "drop", "cloud", "bean", "onigiri", "peanut", "pebble", "square", "jelly", "gem", "gear", "heart",
+    // Animated, from web/open-bot-avatar.js
+    "controller", "barbell", "mug", "lightbulb", "chat", "sprout", "watering-can",
+];
 
 fn env(key: &str, default: &str) -> String {
     std::env::var(key).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| default.into())
@@ -216,6 +220,7 @@ async fn web(uri: axum::http::Uri) -> Response {
     let file = match path {
         "/" | "/index.html" => "index.html",
         "/app.js" => "app.js",
+        "/open-bot-avatar.js" => "open-bot-avatar.js",
         "/styles.css" => "styles.css",
         _ => return (StatusCode::NOT_FOUND, "Not found").into_response(),
     };
@@ -229,6 +234,7 @@ async fn web(uri: axum::http::Uri) -> Response {
         None => match file {
             "index.html" => include_str!("../../web/index.html"),
             "app.js" => include_str!("../../web/app.js"),
+            "open-bot-avatar.js" => include_str!("../../web/open-bot-avatar.js"),
             _ => include_str!("../../web/styles.css"),
         }
         .to_string(),

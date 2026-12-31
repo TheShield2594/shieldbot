@@ -58,6 +58,8 @@ Also planned: computer use (Bots drive the browser and GUI apps), skills, and Sl
 
 Every Bot gets a robot. Pick one of 12 shapes and 11 colors when you create it.
 
+Want more life? Pick one of 7 animated avatars instead, from [Open Bot Avatar](https://github.com/DominikScholz/open-bot-avatar) (MIT). They follow your cursor and show when a Bot is thinking, working, waiting for you, or stuck.
+
 ## Quick start
 
 ```sh

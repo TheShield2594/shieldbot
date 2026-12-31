@@ -1,4 +1,5 @@
 // Thin client: all state lives on the server. Live updates come over /api/events.
+import { examples, mountAvatar, renderAvatarSvg } from "./open-bot-avatar.js";
 
 // Bot avatars: soft "Squish" robots. One body color, plus a dark visor with two eyes.
 // Each shape is (color, face) => SVG. face is the visor function, or none() for the bare silhouette.
@@ -37,14 +38,50 @@ const SHAPES = {
 // Shapes from before the robots, so existing Bots keep a similar look.
 const OLD_SHAPES = { round: "waddle", star: "gear", flower: "gear", scallop: "gear", splat: "gear", blob: "pebble", egg: "drop", wide: "bean", triangle: "onigiri", pentagon: "gem", hexagon: "gem" };
 
+// Animated avatars from Open Bot Avatar. Same (color, shape) as the robots; keep the ids in sync with SHAPES in main.rs.
+const ANIMATED = Object.fromEntries(examples.map((d) => [d.id, d]));
+
 // ring: draw a selection outline that follows the shape.
 function avatar(color, shape = "waddle", size = 48, ring = false) {
+  if (ANIMATED[shape]) return `<span class="avatar animated ${ring ? "ring" : ""}" style="width:${size}px;height:${size}px">${renderAvatarSvg(ANIMATED[shape], { color })}</span>`;
   const draw = SHAPES[shape] ?? SHAPES[OLD_SHAPES[shape]] ?? SHAPES.waddle;
   const scaled = (k, s) => `<g transform="translate(24 24) scale(${k}) translate(-24 -24)">${s}</g>`;
   const body = draw(color, visor(color));
   return `<svg class="avatar" viewBox="0 0 48 48" width="${size}" height="${size}" style="stroke:none;width:${size}px;height:${size}px;overflow:visible">
     ${ring ? scaled(1.1, draw("#4a4a4a", none)) + scaled(1.02, draw("#1f1f1f", none)) + scaled(.86, body) : body}
   </svg>`;
+}
+
+// What a Bot is doing, as an avatar state.
+function avatarState(b) {
+  if (b.working) return b.status === "Thinking" ? "thinking" : "working";
+  return { question: "waiting", error: "blocked" }[b.attention] ?? "idle";
+}
+
+// A Bot's avatar in one place on the page (slot). Animated ones start as an empty box that syncAvatars() fills.
+const live = new Map(); // "slot:botId" -> { host, mounted, key }
+function botAvatar(b, slot, size) {
+  if (!ANIMATED[b.shape]) return avatar(b.color, b.shape, size);
+  const data = { shape: b.shape, color: b.color, state: avatarState(b) };
+  return `<span class="avatar animated" data-live="${esc(`${slot}:${b.id}`)}" data-options="${esc(JSON.stringify(data))}" style="width:${size}px;height:${size}px"></span>`;
+}
+
+// Call after replacing HTML: moves running avatars into their new boxes, so a re-render never restarts them.
+function syncAvatars() {
+  for (const box of document.querySelectorAll("[data-options]")) {
+    const id = box.dataset.live, key = box.dataset.options;
+    const a = live.get(id);
+    if (a?.host === box) continue;
+    const { shape, color, state } = JSON.parse(key);
+    const options = { definition: ANIMATED[shape], color, state };
+    if (!a) {
+      live.set(id, { host: box, key, mounted: mountAvatar(box, { ...options, label: "", followPointer: true }) });
+      continue;
+    }
+    box.replaceWith(a.host);
+    if (a.key !== key) { a.key = a.host.dataset.options = key; a.mounted.update(options); }
+  }
+  for (const [id, a] of live) if (!a.host.isConnected) { a.mounted.destroy(); live.delete(id); }
 }
 
 const $ = (id) => document.getElementById(id);
@@ -104,7 +141,7 @@ function upsertBot(b) {
 // Sidebar
 function renderSidebar() {
   const p = primary();
-  $("primary-bot").innerHTML = p ? `<div class="avatar-wrap">${avatar(p.color, p.shape, 82)}
+  $("primary-bot").innerHTML = p ? `<div class="avatar-wrap">${botAvatar(p, "list", 82)}
     <span class="badge"><svg viewBox="0 0 24 24"><path d="M12 2l3 7 7 .6-5.3 4.7 1.6 7.2L12 17.8 5.7 21.5l1.6-7.2L2 9.6 9 9z"/></svg></span>
     ${p.unread && p.id !== activeId ? '<span class="unread"></span>' : ""}</div>
     <span>${esc(p.name)}</span>` : "";
@@ -114,7 +151,7 @@ function renderSidebar() {
   const list = bots.filter((b) => !b.primary && b.hidden === showHidden)
     .filter((b) => !q || b.name.toLowerCase().includes(q) || (b.preview || "").toLowerCase().includes(q));
   $("bot-list").innerHTML = list.map((b) => `<button class="bot-row ${b.id === activeId ? "active" : ""}" data-id="${b.id}">
-      ${avatar(b.color, b.shape, 52)}
+      ${botAvatar(b, "list", 52)}
       <div class="meta"><div class="name">${esc(b.name)}</div>
         <div class="preview">${b.working ? `<em>${esc(b.status || "Working")}…</em>` : esc(b.preview || "")}</div></div>
       ${b.unread && b.id !== activeId ? '<span class="unread"></span>' : ""}
@@ -125,6 +162,7 @@ function renderSidebar() {
   $("hidden-count").textContent = showHidden ? "" : hidden;
   $("me-name").textContent = me.name;
   $("me-avatar").textContent = (me.name || "?")[0].toUpperCase();
+  syncAvatars();
 }
 
 // Chat
@@ -172,7 +210,7 @@ function renderChat(keepScroll) {
   if (!b) { $("messages").innerHTML = ""; return; }
   const el = $("messages");
   const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
-  $("bot-pill").innerHTML = `${avatar(b.color, b.shape, 30)}<span>${esc(b.name)}</span><span class="harness">${esc(b.harness)}</span>`;
+  $("bot-pill").innerHTML = `${botAvatar(b, "chat", 30)}<span>${esc(b.name)}</span><span class="harness">${esc(b.harness)}</span>`;
   $("input").placeholder = `Message ${b.name}`;
   const list = messages[b.id] || [];
   let html = list.map((m, i) => renderMessage(m, list[i - 1])).join("");
@@ -183,6 +221,7 @@ function renderChat(keepScroll) {
       <em class="status">${esc(b.status || "Working")}</em><button class="stop" id="stop">Stop</button></div></div>`;
   }
   el.innerHTML = html;
+  syncAvatars();
   if (!keepScroll || atBottom) scrollToBottom(); else updateScrollBtn();
 }
 
@@ -405,12 +444,20 @@ const HARNESS_NAMES = { claude: "Claude Code", codex: "Codex", pi: "Pi" };
 const nb = { color: COLORS[0], shape: "waddle", harness: "claude" };
 const pickOne = (a) => a[Math.floor(Math.random() * a.length)];
 
+// Shape and color choices, for the New Bot window and the details panel.
+function shapeButtons(current, color, size) {
+  const group = (label, ids) => `<div class="nb-group">${label}</div><div class="nb-shapes">${ids.map((s) =>
+    `<button type="button" class="nb-shape" data-shape="${s}" title="${esc(ANIMATED[s]?.name ?? cap(s))}">${avatar(color, s, size, s === current)}</button>`).join("")}</div>`;
+  return group("Robots", Object.keys(SHAPES)) + group("Animated", Object.keys(ANIMATED));
+}
+const colorButtons = (current) => COLORS.map((c) =>
+  `<button type="button" class="nb-color ${c === current ? "on" : ""}" data-color="${c}" style="background:${c}" title="${c}"></button>`).join("");
+
 function renderNewBot() {
-  $("nb-preview").innerHTML = avatar(nb.color, nb.shape, 150);
-  $("nb-shapes").innerHTML = Object.keys(SHAPES).map((s) =>
-    `<button type="button" class="nb-shape" data-shape="${s}" title="${s}">${avatar(nb.color, s, 60, s === nb.shape)}</button>`).join("");
-  $("nb-colors").innerHTML = COLORS.map((c) =>
-    `<button type="button" class="nb-color ${c === nb.color ? "on" : ""}" data-color="${c}" style="background:${c}" title="${c}"></button>`).join("");
+  $("nb-preview").innerHTML = botAvatar({ id: "new", ...nb }, "preview", 150);
+  syncAvatars();
+  $("nb-shapes").innerHTML = shapeButtons(nb.shape, nb.color, 54);
+  $("nb-colors").innerHTML = colorButtons(nb.color);
   const list = harnesses.length ? harnesses : Object.keys(HARNESS_NAMES);
   $("nb-harness").innerHTML = list.map((h) =>
     `<option value="${h}" ${h === nb.harness ? "selected" : ""}>${HARNESS_NAMES[h] || h}</option>`).join("");
@@ -418,14 +465,14 @@ function renderNewBot() {
 }
 
 function openNewBot() {
-  Object.assign(nb, { color: pickOne(COLORS), shape: pickOne(Object.keys(SHAPES)), harness: defaultHarness });
+  Object.assign(nb, { color: pickOne(COLORS), shape: pickOne([...Object.keys(SHAPES), ...Object.keys(ANIMATED)]), harness: defaultHarness });
   $("nb-name").value = "";
   $("nb-error").hidden = true;
   renderNewBot();
   $("nb").hidden = false;
   $("nb-name").focus();
 }
-const closeNewBot = () => { $("nb").hidden = true; };
+const closeNewBot = () => { $("nb").hidden = true; $("nb-preview").innerHTML = ""; syncAvatars(); };
 
 $("new-btn").addEventListener("click", openNewBot);
 $("nb-close").addEventListener("click", closeNewBot);
@@ -481,7 +528,7 @@ function renderDetails() {
   const el = $("details");
   const b = bot(activeId);
   el.hidden = !details.open || !b;
-  if (el.hidden) return;
+  if (el.hidden) { el.innerHTML = ""; syncAvatars(); return; }
   const toggle = (on, attrs) => `<button type="button" class="switch ${on ? "on" : ""}" ${attrs}><span></span></button>`;
   const routines = details.routines.length
     ? details.routines.map((r) => `<div class="d-item"><div class="d-text"><div>${esc(r.name)}</div><div class="d-sub">${esc(r.cron)}</div></div>
@@ -498,10 +545,12 @@ function renderDetails() {
     <div class="d-section"><span>Computer</span></div>
     <div class="d-card"><div class="d-item d-computer">
       <div class="d-text"><div>Bot's computer</div><div class="d-sub">${b.working ? esc(b.status || "Working") : "Asleep"}</div></div>
-      <div class="d-screen ${b.working ? "awake" : ""}">${avatar(b.color, b.shape, 40)}${b.working ? "" : "<i>z</i>"}</div>
+      <div class="d-screen ${b.working ? "awake" : ""}">${botAvatar(b, "computer", 40)}${b.working ? "" : "<i>z</i>"}</div>
     </div></div>`;
   const list = harnesses.length ? harnesses : Object.keys(HARNESS_NAMES);
   const settings = `
+    <div class="d-section"><span>Avatar</span></div>
+    <div class="d-card d-avatar">${shapeButtons(b.shape, b.color, 36)}<div class="nb-colors">${colorButtons(b.color)}</div></div>
     <div class="d-section"><span>Bot</span></div>
     <div class="d-card">
       <label class="d-item"><span class="d-text">Runs on</span>
@@ -511,13 +560,14 @@ function renderDetails() {
     ${b.primary ? "" : `<div class="d-card"><button class="d-item d-link d-danger" id="d-delete">${ICONS.trash}<span>Delete Bot</span></button></div>`}`;
   el.innerHTML = `
     <button class="d-close" id="d-close" title="Close"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
-    <div class="d-hero">${avatar(b.color, b.shape, 120)}
+    <div class="d-hero">${botAvatar(b, "details", 120)}
       <input class="d-name" id="d-name" value="${esc(b.name)}" maxlength="60" title="Rename" spellcheck="false" /></div>
     <div class="d-tabs">
       <button data-tab="activity" class="${details.tab === "activity" ? "on" : ""}">Activity</button>
       <button data-tab="settings" class="${details.tab === "settings" ? "on" : ""}">Settings</button>
     </div>
     ${details.tab === "activity" ? activity : settings}`;
+  syncAvatars();
 }
 
 async function patchBot(body) {
@@ -532,6 +582,8 @@ $("details").addEventListener("click", async (e) => {
   if (t.id === "d-close") return closeDetails();
   if (t.dataset.tab) { details.tab = t.dataset.tab; return renderDetails(); }
   if (t.dataset.prefill) { $("input").value = t.dataset.prefill; $("input").focus(); return; }
+  if (t.dataset.shape) return patchBot({ shape: t.dataset.shape });
+  if (t.dataset.color) return patchBot({ color: t.dataset.color });
   if (t.id === "d-hide") return patchBot({ hidden: !bot(activeId).hidden });
   if (t.dataset.routine) {
     const r = details.routines.find((x) => x.id === t.dataset.routine);
