@@ -15,7 +15,7 @@ Message a Bot in a DM, or mention it in a channel. Answers and approval cards co
        "app_home": { "messages_tab_enabled": true, "messages_tab_read_only_enabled": false },
        "bot_user": { "display_name": "SuperBot", "always_online": true }
      },
-     "oauth_config": { "scopes": { "bot": ["app_mentions:read", "chat:write", "im:history"] } },
+     "oauth_config": { "scopes": { "bot": ["app_mentions:read", "chat:write", "files:read", "files:write", "im:history"] } },
      "settings": {
        "event_subscriptions": { "bot_events": ["app_mention", "message.im"] },
        "interactivity": { "is_enabled": true },
@@ -35,7 +35,7 @@ Good to know:
 - Whoever controls your Slack account can command the Bot and approve its actions.
 - Write `stop` to stop the current task.
 - One Bot answers in Slack. It can ask the others.
-- Files you attach in Slack don't reach the Bot.
+- Files work both ways, up to 250 MB. If you set up Slack before this worked, add the scopes `files:read` and `files:write` under **OAuth & Permissions** and install the app again.
 - What a routine writes goes to the web app and your phone's notifications, not to Slack.
 
 ## Email

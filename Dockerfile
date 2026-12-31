@@ -47,7 +47,7 @@ RUN npm install -g --no-fund --no-audit \
       "@earendil-works/pi-coding-agent@$PI_VERSION" \
  && npm cache clean --force
 # Not root: Claude Code refuses to skip permissions as root.
-RUN useradd --create-home --shell /bin/bash bot && install -d -o bot -g bot /data /workspace
+RUN useradd --create-home --shell /bin/bash bot && install -d -o bot -g bot /data /workspace /backups
 # Keep botctl next to botd.
 COPY --from=build /out/ /usr/local/bin/
 # Run-only for the bot user: Linux then hides these processes' environment (AUTH_PASSWORD, VAULT_KEY) from it.

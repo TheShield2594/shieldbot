@@ -131,6 +131,7 @@ const messages = {}; // botId -> array, loaded on first open
 const drafts = {}; // botId -> streaming text
 let activeId = localStorage.getItem("activeBot");
 let filter = "";
+let found = []; // messages that match the search
 let showHidden = false;
 
 const bot = (id) => bots.find((b) => b.id === id);
@@ -151,14 +152,21 @@ function renderSidebar() {
   $("primary-bot").classList.toggle("active", p?.id === activeId);
 
   const q = filter.toLowerCase();
-  const list = bots.filter((b) => !b.primary && b.hidden === showHidden)
+  const list = bots.filter((b) => q ? true : !b.primary && b.hidden === showHidden)
     .filter((b) => !q || b.name.toLowerCase().includes(q) || (b.preview || "").toLowerCase().includes(q));
   $("bot-list").innerHTML = list.map((b) => `<button class="bot-row ${b.id === activeId ? "active" : ""}" data-id="${b.id}">
       ${botAvatar(b, "list", 52)}
       <div class="meta"><div class="name">${esc(b.name)}</div>
         <div class="preview">${b.working ? `<em>${esc(b.status || "Working")}…</em>` : esc(b.preview || "")}</div></div>
       ${b.unread && b.id !== activeId ? '<span class="unread"></span>' : ""}
-    </button>`).join("") || (showHidden ? '<div class="empty">No hidden Bots.</div>' : "");
+    </button>`).join("") || (showHidden && !q ? '<div class="empty">No hidden Bots.</div>' : "");
+  if (q) {
+    // The server marks matches with \u0001 and \u0002.
+    const hit = (t) => esc(t).replace(/\u0001/g, "<mark>").replace(/\u0002/g, "</mark>");
+    $("bot-list").innerHTML += found.map((m) => `<button class="hit" data-msg="${m.id}" data-bot="${esc(m.botId)}">
+      <span class="hit-top"><b>${esc(m.role === "user" ? `You to ${bot(m.botId)?.name ?? "a Bot"}` : bot(m.botId)?.name ?? "A Bot")}</b><span>${when(m.at)}</span></span><span class="hit-text">${hit(m.text)}</span></button>`).join("")
+      || (list.length ? "" : '<div class="empty">Nothing found.</div>');
+  }
 
   const hidden = bots.filter((b) => b.hidden).length;
   $("hidden-label").textContent = showHidden ? "Back to Bots" : "Hidden Bots";
@@ -192,7 +200,9 @@ function renderMessage(m, prev) {
     const label = m.role === "peer" ? `From ${esc(who)}` : `Reply from ${esc(who)}`;
     return out + `<div class="msg-row peer"><div class="bubble"><div class="from">${label}</div>${md(m.text)}</div></div>`;
   }
-  if (m.role === "user") return out + `<div class="msg-row user"><div class="bubble">${esc(m.text).replace(/\n/g, "<br>")}</div></div>`;
+  const files = m.files?.length ? `<div class="msg-row ${m.role === "user" ? "user" : "bot"}"><div class="files">${m.files.map((f) => fileCard(m.botId, f)).join("")}</div></div>` : "";
+  if (m.role === "user") return out + files + (m.text ? `<div class="msg-row user"><div class="bubble">${esc(m.text).replace(/\n/g, "<br>")}</div></div>` : "");
+  out += files;
   if (m.text) {
     out += `<div class="msg-row bot" data-id="${m.id}"><div class="bubble ${m.error ? "error" : ""}">${md(m.text)}</div>${ACTIONS}</div>`;
   }
@@ -210,6 +220,99 @@ function renderMessage(m, prev) {
   return out;
 }
 
+// Files in chat. The server sets what each may do; anything it doesn't know only downloads.
+const sizeText = (n) => (n < 1000 ? `${n} ${n === 1 ? "byte" : "bytes"}` : n < 1e6 ? `${Math.round(n / 1e3)} KB` : n < 1e9 ? `${(n / 1e6).toFixed(1)} MB` : `${(n / 1e9).toFixed(1)} GB`);
+const fileUrl = (botId, id) => `/api/bots/${botId}/files/${id}`;
+const fileCard = (botId, f) => {
+  const data = `data-file="${esc(f.id)}" data-bot="${esc(botId)}" title="${esc(f.name)}"`;
+  if (f.kind === "image") return `<button class="file image" ${data}><img src="${fileUrl(botId, f.id)}" alt="${esc(f.name)}" loading="lazy" /></button>`;
+  return `<button class="file" ${data}><span class="ext">${esc((f.name.match(/\.(\w{1,5})$/)?.[1] ?? "file").toUpperCase())}</span>
+    <span class="file-text"><b>${esc(f.name)}</b><span>${sizeText(f.size)}</span></span></button>`;
+};
+
+function save(url, name) {
+  const a = Object.assign(document.createElement("a"), { href: url, download: name ?? "" });
+  document.body.append(a);
+  a.click();
+  a.remove();
+}
+
+function openFile(botId, id) {
+  const f = messages[botId]?.flatMap((m) => m.files ?? []).find((x) => x.id === id);
+  if (!f) return;
+  const url = fileUrl(botId, id);
+  if (!f.kind) return save(`${url}?download`, f.name);
+  const view = {
+    image: () => Object.assign(new Image(), { src: url, alt: f.name }),
+    video: () => Object.assign(document.createElement("video"), { src: url, controls: true, autoplay: true, playsInline: true }),
+    audio: () => Object.assign(document.createElement("audio"), { src: url, controls: true, autoplay: true }),
+  }[f.kind]?.() ?? Object.assign(document.createElement("iframe"), { title: f.name });
+  if (view.tagName === "IFRAME") {
+    if (f.kind !== "pdf") view.setAttribute("sandbox", f.kind === "html" ? "allow-scripts" : "");
+    view.className = f.kind;
+    view.src = url;
+  }
+  $("viewer-name").textContent = f.name;
+  Object.assign($("viewer-save"), { href: `${url}?download`, download: f.name });
+  $("viewer-body").replaceChildren(view);
+  $("viewer").hidden = false;
+  $("viewer-close").focus();
+}
+const closeViewer = () => { $("viewer").hidden = true; $("viewer-body").replaceChildren(); };
+$("viewer-close").addEventListener("click", closeViewer);
+$("viewer-body").addEventListener("click", (e) => { if (e.target === $("viewer-body")) closeViewer(); });
+
+// Files waiting to be sent, per Bot.
+const attached = {}; // botId -> [{ name, id?, error? }]
+function renderAttached() {
+  const list = attached[activeId] ?? [];
+  $("attached").innerHTML = list.map((f, i) => `<span class="chip ${f.error ? "bad" : ""}" title="${esc(f.error ?? f.name)}"><span>${esc(f.name)}</span>${f.id || f.error ? "" : '<i class="spin"></i>'}
+    <button type="button" data-drop="${i}" title="Remove">×</button></span>`).join("");
+  $("attached").hidden = !list.length;
+  document.body.classList.toggle("attaching", list.length > 0);
+}
+async function attach(files) {
+  const id = activeId;
+  const list = (attached[id] ??= []);
+  if (list.length + files.length > 20) return alert("Send up to 20 files at a time.");
+  await Promise.all([...files].map(async (file) => {
+    const f = { name: file.name || "file" };
+    list.push(f);
+    renderAttached();
+    try {
+      if (file.size > 250 * 2 ** 20) throw new Error(`${f.name} is too large. Files can be up to 250 MB.`);
+      const res = await fetch(`/api/bots/${id}/files?name=${encodeURIComponent(f.name)}`, { method: "POST", body: file });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || (res.status === 413 ? "Your proxy doesn't allow files this large." : `HTTP ${res.status}`));
+      f.id = data.id;
+    } catch (err) {
+      f.error = err.message;
+      if (list.includes(f)) alert(`Couldn't attach ${f.name}. ${err.message}`);
+    }
+    renderAttached();
+  }));
+}
+$("attach").addEventListener("click", () => $("file-input").click());
+$("file-input").addEventListener("change", (e) => { attach([...e.target.files]); e.target.value = ""; });
+$("attached").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-drop]");
+  if (b) { attached[activeId].splice(+b.dataset.drop, 1); renderAttached(); }
+});
+$("input").addEventListener("paste", (e) => {
+  if (!e.clipboardData.files.length) return;
+  e.preventDefault();
+  attach([...e.clipboardData.files]);
+});
+const chatArea = document.querySelector(".chat");
+const hasFiles = (e) => e.dataTransfer?.types.includes("Files");
+for (const type of ["dragover", "dragleave", "drop"]) document.addEventListener(type, (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault(); // or the browser leaves SuperBot to open the file
+  const on = chatArea.contains(e.target);
+  chatArea.classList.toggle("dropping", type === "dragover" && on);
+  if (type === "drop" && on) attach([...e.dataTransfer.files]);
+});
+
 function renderChat(keepScroll) {
   const b = bot(activeId);
   if (!b) { $("messages").innerHTML = ""; return; }
@@ -218,8 +321,8 @@ function renderChat(keepScroll) {
   $("bot-pill").innerHTML = `${botAvatar(b, "chat", 30)}<span>${esc(b.name)}</span><span class="harness">${esc(b.harness)}</span>`;
   $("input").placeholder = `Message ${b.name}`;
   const list = messages[b.id] || [];
-  let html = list.map((m, i) => renderMessage(m, list[i - 1])).join("");
-  if (b.working) {
+  let html = list.map((m, i) => `<div class="msg" data-msg="${m.id}">${renderMessage(m, list[i - 1])}</div>`).join("");
+  if (b.working && !past[b.id]) {
     const draft = drafts[b.id];
     if (draft) html += `<div class="msg-row bot"><div class="bubble">${md(draft)}</div></div>`;
     html += `<div class="msg-row bot"><div class="bubble typing"><span></span><span></span><span></span>
@@ -227,7 +330,7 @@ function renderChat(keepScroll) {
   }
   el.innerHTML = html;
   syncAvatars();
-  if (!keepScroll || atBottom) scrollToBottom(); else updateScrollBtn();
+  if ((!keepScroll || atBottom) && !past[b.id]) scrollToBottom(); else updateScrollBtn();
 }
 
 function scrollToBottom() {
@@ -238,7 +341,47 @@ function scrollToBottom() {
 
 function updateScrollBtn() {
   const el = $("messages");
-  $("scroll-down").classList.toggle("show", el.scrollHeight - el.scrollTop - el.clientHeight > 80);
+  $("scroll-down").classList.toggle("show", !!past[activeId] || el.scrollHeight - el.scrollTop - el.clientHeight > 80);
+}
+
+// Older messages load when you scroll up. After jumping to a search result, `past` marks a
+// chat that shows an old part of itself: newer messages load when you scroll down.
+const past = {}, start = {}; // botId -> true; start: the very first message is loaded
+let paging = false;
+async function page(way) {
+  const id = activeId, list = messages[id];
+  if (paging || !list?.length || (way === "before" ? start[id] : !past[id])) return;
+  paging = true;
+  try {
+    const more = await api("GET", `/api/bots/${id}/messages?${way}=${way === "before" ? list[0].id : list.at(-1).id}`);
+    if (messages[id] !== list) return;
+    if (way === "before") list.unshift(...more); else list.push(...more.filter((m) => m.id > list.at(-1).id));
+    if (more.length < 100) { if (way === "before") start[id] = true; else delete past[id]; }
+    if (id !== activeId) return;
+    const el = $("messages"), was = el.scrollHeight, top = el.scrollTop;
+    renderChat(true);
+    el.scrollTop = way === "before" ? top + el.scrollHeight - was : top;
+  } catch { /* the next scroll tries again */ } finally { paging = false; }
+}
+async function latest() {
+  delete past[activeId];
+  delete start[activeId];
+  messages[activeId] = await api("GET", `/api/bots/${activeId}/messages`);
+  renderChat();
+}
+/** Opens a chat at one message. */
+async function jump(botId, id) {
+  if (!messages[botId]?.some((m) => m.id === id)) {
+    messages[botId] = await api("GET", `/api/bots/${botId}/messages?around=${id}`);
+    past[botId] = true;
+    delete start[botId];
+  }
+  setMobileChat(true);
+  await open(botId);
+  const row = document.querySelector(`#messages [data-msg="${id}"]`);
+  row?.scrollIntoView({ block: "center" });
+  row?.classList.add("found");
+  setTimeout(() => document.querySelector(".found")?.classList.remove("found"), 2500);
 }
 
 async function open(id) {
@@ -249,6 +392,7 @@ async function open(id) {
   voice?.check();
   if (!messages[id]) messages[id] = await api("GET", `/api/bots/${id}/messages`);
   markRead();
+  renderAttached();
   render();
   if (details.open) openDetails(); // load the new Bot's routines
   if (!$("screen").hidden) loadScreen();
@@ -264,11 +408,11 @@ function markRead() {
 
 const setMobileChat = (on) => document.body.classList.toggle("in-chat", on); // phones show the list or the chat
 
-async function sendText(text, answer) {
+async function sendText(text, answer, files) {
   const b = bot(activeId);
-  if (!b || !text) return;
+  if (!b || !(text || files?.length)) return;
   try {
-    await api("POST", `/api/bots/${b.id}/messages`, { text, answer });
+    await api("POST", `/api/bots/${b.id}/messages`, { text, answer, files });
     return true;
   } catch (err) {
     alert(err.message);
@@ -382,7 +526,7 @@ function connect() {
     if (e.type === "resync") return void load(true);
     if (e.type === "message") {
       const list = messages[e.message.botId];
-      if (list && !list.some((m) => m.id === e.message.id)) list.push(e.message);
+      if (list && !past[e.message.botId] && !list.some((m) => m.id === e.message.id)) list.push(e.message);
       if (e.message.role === "bot") delete drafts[e.message.botId];
       if (e.bot) upsertBot(e.bot);
       if (e.message.botId === activeId) markRead();
@@ -425,12 +569,21 @@ async function load(refresh) {
   harnesses = state.harnesses;
   defaultHarness = state.defaultHarness;
   bots = state.bots;
-  if (refresh) for (const id of Object.keys(messages)) messages[id] = await api("GET", `/api/bots/${id}/messages`);
+  if (refresh) for (const id of Object.keys(messages)) {
+    if (past[id]) continue;
+    const now = await api("GET", `/api/bots/${id}/messages`);
+    // Keep older pages if nothing is missing in between.
+    const seen = messages[id].some((m) => m.id === now[0]?.id);
+    messages[id] = [...(seen ? messages[id].filter((m) => m.id < now[0].id) : []), ...now];
+    if (!seen) delete start[id];
+  }
   await open(activeId);
 }
 
 // Events
 $("bot-list").addEventListener("click", (e) => {
+  const hit = e.target.closest(".hit");
+  if (hit) return void jump(hit.dataset.bot, +hit.dataset.msg).catch((err) => alert(err.message));
   const row = e.target.closest(".bot-row");
   if (row) { setMobileChat(true); open(row.dataset.id); }
 });
@@ -445,6 +598,8 @@ $("messages").addEventListener("click", (e) => {
     if (m) navigator.clipboard.writeText(m.text);
     return;
   }
+  const file = e.target.closest("[data-file]");
+  if (file) return openFile(file.dataset.bot, file.dataset.file);
   if (e.target.closest(".open-screen")) return void openScreen();
   const opt = e.target.closest(".option");
   if (!opt) return;
@@ -459,9 +614,18 @@ $("messages").addEventListener("click", (e) => {
 $("composer").addEventListener("submit", (e) => {
   e.preventDefault();
   const text = $("input").value.trim();
-  if (!text) return void voice?.start(); // nothing typed: talk instead
+  const id = activeId, files = attached[id] ?? [];
+  if (!text && !files.length) return void voice?.start(); // nothing typed: talk instead
+  if (files.some((f) => !f.id && !f.error)) return alert("Still attaching. Try again in a moment.");
   $("input").value = "";
-  sendText(text);
+  attached[id] = [];
+  renderAttached();
+  sendText(text, undefined, files.filter((f) => f.id).map((f) => f.id)).then((ok) => {
+    if (ok || $("input").value || activeId !== id) return;
+    $("input").value = text; // it didn't go out: keep it
+    attached[id] = [...files, ...attached[id]];
+    renderAttached();
+  });
 });
 
 // New Bot window
@@ -654,7 +818,7 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape" && details.
 
 // Settings window: approval rules, Vault, apps, and skills. Shared by all Bots.
 const settings = { tab: "device", rules: [], vault: { on: false, secrets: [] }, apps: [], skills: [], connections: {} };
-const S_TABS = { device: "This device", approvals: "Approvals", vault: "Vault", apps: "Apps", connections: "Connections", skills: "Skills" };
+const S_TABS = { device: "This device", approvals: "Approvals", vault: "Vault", apps: "Apps", connections: "Connections", skills: "Skills", backup: "Backup" };
 
 // Notifications for this browser or phone.
 const worker = "serviceWorker" in navigator ? navigator.serviceWorker.register("sw.js").catch(() => null) : Promise.resolve(null);
@@ -703,8 +867,8 @@ async function openSettings() {
   settings.push = await pushState();
   $("settings").hidden = false;
   try {
-    [settings.rules, settings.vault, settings.apps, settings.skills, settings.connections, store.direct] =
-      await Promise.all(["rules", "secrets", "apps", "skills", "connections", "directory"].map((p) => api("GET", `/api/${p}`)));
+    [settings.rules, settings.vault, settings.apps, settings.skills, settings.connections, store.direct, settings.backup] =
+      await Promise.all(["rules", "secrets", "apps", "skills", "connections", "directory", "backup"].map((p) => api("GET", `/api/${p}`)));
   } catch (err) { alert(err.message); }
   renderSettings();
 }
@@ -757,6 +921,15 @@ function renderSettings() {
     skills: () => `<p>Instructions every Bot can follow. To add one, get a task working once, then tell the Bot: "Save that as a skill."</p>
       ${card(skills.map((s) => row(s.name, s.about, `/api/skills/${encodeURIComponent(s.name)}`, `<button type="button" class="d-mini" data-skill="${esc(s.name)}">View</button>`)), "No skills yet.")}
       <pre class="s-skill" id="s-skill" hidden></pre>`,
+    backup: () => {
+      const b = settings.backup, last = b.at ? when(b.at) : null;
+      return `<p>One file with your chats, Bots and their memory, files, routines, and settings. Keep it private: anyone who has it can read all that.</p>
+      ${card([`<div class="d-item"><div class="d-text"><div class="s-title">${last ? `Last backup: ${esc(last)}` : "No backup yet"}</div></div></div>`])}
+      <p>${b.daily ? "SuperBot also makes one every day on the server." : "Daily backups are off. To turn them on, see docs/backup.md."}</p>
+      ${b.error ? `<p class="s-bad">The last daily backup failed: ${esc(b.error)}</p>` : ""}
+      <div class="s-form"><button type="button" class="nb-btn primary" id="backup">Download a backup</button></div>
+      <p>Save it somewhere other than your server. Keep a copy of your <code>VAULT_KEY</code> too: it isn't in the file, and without it your saved secrets can't be read. To restore, see docs/backup.md.</p>`;
+    },
   }[settings.tab]();
   if (settings.tab === "apps") loadStore();
 }
@@ -849,6 +1022,7 @@ $("settings").addEventListener("click", async (e) => {
       settings.push = await pushState();
       return renderSettings();
     }
+    if (t.id === "backup") return save("/api/backup/download");
     if (t.id === "change-server") { await pushOff().catch(() => {}); return void iphone.postMessage("server"); }
     if (t.id === "push-test" && !(await api("POST", "/api/push/test")).sent) alert("The push service didn't accept it. Turn notifications off and on again.");
     if (t.dataset.connect) {
@@ -881,7 +1055,10 @@ $("settings").addEventListener("submit", async (e) => {
   if (!path) { await pushOff().catch(() => {}); return void e.target.submit(); } // Log out
   try { savedSettings(path, await api("POST", path, Object.fromEntries(new FormData(e.target)))); } catch (err) { alert(err.message); }
 });
-document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("settings").hidden) closeSettings(); });
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape") return;
+  if (!$("viewer").hidden) closeViewer(); else if (!$("settings").hidden) closeSettings();
+});
 
 // Dictation, in browsers that have it. The browser may send the audio to its maker's servers.
 const Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -988,11 +1165,32 @@ $("hidden-btn").addEventListener("click", () => { showHidden = !showHidden; rend
 $("search-btn").addEventListener("click", () => {
   const s = $("search");
   s.hidden = !s.hidden;
-  if (!s.hidden) s.focus(); else { filter = ""; s.value = ""; renderSidebar(); }
+  if (!s.hidden) s.focus(); else { filter = ""; found = []; s.value = ""; renderSidebar(); }
 });
-$("search").addEventListener("input", (e) => { filter = e.target.value; renderSidebar(); });
-$("messages").addEventListener("scroll", updateScrollBtn);
-$("scroll-down").addEventListener("click", () => $("messages").scrollTo({ top: $("messages").scrollHeight, behavior: "smooth" }));
+let searching;
+$("search").addEventListener("input", (e) => {
+  filter = e.target.value;
+  clearTimeout(searching);
+  if (filter.trim().length < 2) found = [];
+  else searching = setTimeout(async () => {
+    const q = filter;
+    const list = await api("GET", `/api/search?q=${encodeURIComponent(q)}`).catch(() => []);
+    if (q === filter) { found = list; renderSidebar(); }
+  }, 200);
+  renderSidebar();
+});
+$("messages").addEventListener("scroll", () => {
+  updateScrollBtn();
+  const el = $("messages");
+  if (el.scrollTop < 300) page("before");
+  if (el.scrollHeight - el.scrollTop - el.clientHeight < 300) page("after");
+});
+// Pictures make the chat longer once they load.
+$("messages").addEventListener("load", () => {
+  const el = $("messages");
+  if (!past[activeId] && el.scrollHeight - el.scrollTop - el.clientHeight < 350) scrollToBottom();
+}, true);
+$("scroll-down").addEventListener("click", () => past[activeId] ? latest().catch((err) => alert(err.message)) : $("messages").scrollTo({ top: $("messages").scrollHeight, behavior: "smooth" }));
 window.addEventListener("focus", () => { markRead(); renderSidebar(); });
 
 const linked = new URLSearchParams(location.search).get("bot"); // opened from a notification

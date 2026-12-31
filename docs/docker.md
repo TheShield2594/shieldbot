@@ -27,11 +27,12 @@ Or put an API key in `.env`, e.g. `ANTHROPIC_API_KEY`, `CODEX_API_KEY`, or `OPEN
 
 ## Your data
 
-Three volumes survive restarts and rebuilds. `docker compose down -v` deletes them.
+Four volumes survive restarts and rebuilds. `docker compose down -v` deletes them.
 
-- `data`: database, Bot memory, and the Bots' browser sign-ins. Back this up.
+- `data`: database, Bot memory, and the Bots' browser sign-ins.
 - `workspace`: the Bots' files.
 - `home`: agent logins and sessions. Treat it like a password.
+- `backups`: one backup a day. It's on the same disk, so also keep one elsewhere: [backup.md](backup.md).
 
 `HOST`, `DATA_DIR`, and `WORKSPACE_DIR` from `.env` are ignored in Docker. `PORT` is the port on your machine.
 
@@ -54,6 +55,8 @@ USER_NAME=<their name>
 PORT=3001
 ENV_FILE=.env.<name>
 ```
+
+If you set `BACKUP_FOLDER`, give each person a different folder.
 
 Then start it, and log in to an agent for them:
 

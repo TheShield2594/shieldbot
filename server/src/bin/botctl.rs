@@ -17,6 +17,7 @@ const HELP: &str = r#"botctl: manage your routines (scheduled tasks).
   botctl routine pause <id> | resume <id>
   botctl bots                                      List all Bots
   botctl ask "<Bot name or id>" "<message>"        Ask another Bot; prints its reply
+  botctl send "<file>" ["<file>"...]               Give the user files; they appear in the chat
   botctl handoff "<what you need>"                 Ask the user to take over your screen; waits for "Done"
 
   botctl approve "<exactly what will happen>"      Ask the user's OK for something SuperBot can't check
@@ -40,17 +41,22 @@ where * matches anything, like "*@school.org". Keep it as narrow as the job allo
 If the other Bot takes longer, its reply arrives later as a new message."#;
 
 fn api(method: &str, path: &str, body: Option<String>) -> Result<String, String> {
+    let body = body.unwrap_or_default();
+    call(method, path, body.len() as u64, body.as_bytes())
+}
+
+fn call(method: &str, path: &str, size: u64, mut body: impl Read) -> Result<String, String> {
     let (Ok(base), Ok(token)) = (std::env::var("BOT_API"), std::env::var("BOT_TOKEN")) else {
         return Err("botctl only works inside a Bot run (BOT_API and BOT_TOKEN are missing).".into());
     };
     let addr = base.trim_start_matches("http://").trim_end_matches('/');
     let mut s = TcpStream::connect(addr).map_err(|e| format!("Can't reach the server: {e}"))?;
-    let body = body.unwrap_or_default();
     let req = format!(
-        "{method} {path} HTTP/1.0\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-        body.len()
+        "{method} {path} HTTP/1.0\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {size}\r\n\r\n"
     );
     s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    // If the server refuses early, its answer says why.
+    let _ = std::io::copy(&mut body, &mut s);
     let mut res = String::new();
     s.read_to_string(&mut res).map_err(|e| e.to_string())?;
     let (head, body) = res.split_once("\r\n\r\n").unwrap_or((&res, ""));
@@ -62,6 +68,19 @@ fn api(method: &str, path: &str, body: Option<String>) -> Result<String, String>
         let msg = body.split("\"error\":\"").nth(1).and_then(|r| r.split('"').next()).unwrap_or(body);
         Err(format!("{msg} (HTTP {code})"))
     }
+}
+
+/// Sends the content, not the path: the server must not read files on a Bot's behalf.
+fn upload(bot: &str, path: &str) -> Result<String, String> {
+    let f = std::fs::File::open(path).map_err(|e| format!("Can't open {path}: {e}"))?;
+    let meta = f.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err(format!("{path} isn't a file. Zip a folder first."));
+    }
+    let name = std::path::Path::new(path).file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let name: String = name.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+    let out = call("POST", &format!("/api/bots/{bot}/files?name={name}"), meta.len(), f.take(meta.len()))?;
+    out.split("\"id\":\"").nth(1).and_then(|r| r.split('"').next()).map(json_str).ok_or("Unexpected answer from the server".into())
 }
 
 fn json_str(s: &str) -> String {
@@ -109,6 +128,10 @@ fn run(args: &[String]) -> Result<String, String> {
         ["ask", to, message] => {
             let body = format!("{{\"from\":{},\"to\":{},\"text\":{}}}", json_str(&bot), json_str(to), json_str(message));
             api("POST", "/api/ask", Some(body))
+        }
+        ["send", files @ ..] if !files.is_empty() => {
+            let ids = files.iter().map(|f| upload(&bot, f)).collect::<Result<Vec<_>, _>>()?;
+            api("POST", "/api/share", Some(format!("{{\"files\":[{}]}}", ids.join(",")))).map(|_| "Sent. The user sees it in the chat.".into())
         }
         ["handoff", text] => {
             let body = format!("{{\"from\":{},\"text\":{}}}", json_str(&bot), json_str(text));

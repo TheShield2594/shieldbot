@@ -129,13 +129,10 @@ fn message(app: &Arc<App>, s: &Slack, e: &Value) {
         }
         return;
     }
-    let mut text = plain_text(e["text"].as_str().unwrap_or(""));
-    if e["files"].as_array().is_some_and(|f| !f.is_empty()) {
-        text.push_str("\n\n(The user attached files in Slack. You can't open them. Ask them to send files another way.)");
-    }
-    let text = text.trim();
+    let text = plain_text(e["text"].as_str().unwrap_or(""));
+    let files: Vec<Value> = e["files"].as_array().into_iter().flatten().take(crate::files::MAX_PER_MESSAGE).cloned().collect();
     let Some(bot) = app.db.bot(&s.bot).or_else(|| app.db.bots().into_iter().find(|b| b.primary)) else { return };
-    if text.is_empty() {
+    if text.is_empty() && files.is_empty() {
         return;
     }
     if text.eq_ignore_ascii_case("stop") {
@@ -145,10 +142,76 @@ fn message(app: &Arc<App>, s: &Slack, e: &Value) {
     if app.queued(&bot.id) >= 20 {
         return tell(app, &via, "I have too much queued. Try again later.");
     }
-    let m = app.db.add_message(&bot.id, "user", text, None, false, Some("queued"));
-    app.db.set_via(m.id, &via);
+    if files.is_empty() {
+        return deliver(app, &bot.id, &via, &text, &[]);
+    }
+    let (app, s) = (app.clone(), s.clone());
+    tokio::spawn(async move {
+        let mut got = Vec::new();
+        for f in &files {
+            match fetch(&app, &s, &bot.id, f).await {
+                Ok(f) => got.push(f),
+                Err(e) => tell(&app, &via, &format!("I couldn't get {}: {e}", f["name"].as_str().unwrap_or("a file"))),
+            }
+        }
+        if !got.is_empty() || !text.is_empty() {
+            deliver(&app, &bot.id, &via, &text, &got);
+        }
+    });
+}
+
+fn deliver(app: &Arc<App>, bot_id: &str, via: &str, text: &str, files: &[Value]) {
+    let m = app.db.add_message_files(bot_id, "user", text, Some("queued"), files);
+    app.db.set_via(m.id, via);
     app.push_message(&m);
-    app.enqueue(Message { via: Some(via), ..m });
+    app.enqueue(Message { via: Some(via.into()), ..m });
+}
+
+const SCOPES: &str = "Slack didn't allow it. Add the scopes files:read and files:write to your Slack app and install it again (docs/connections.md)";
+
+/// Saves a file someone attached in Slack.
+async fn fetch(app: &App, s: &Slack, bot_id: &str, f: &Value) -> Result<Value, String> {
+    let link = f["url_private_download"].as_str().or(f["url_private"].as_str()).unwrap_or("");
+    let url = reqwest::Url::parse(link).map_err(|_| "Slack sent no address for it")?;
+    // The token goes to Slack only. Files kept elsewhere, like Google Drive, have other addresses.
+    let slack = url.scheme() == "https" && url.host_str().is_some_and(|h| h.ends_with(".slack.com"));
+    if !slack && !std::env::var("SLACK_API_URL").is_ok_and(|b| link.starts_with(&b)) {
+        return Err("it isn't stored in Slack".into());
+    }
+    let token = app.secret(&s.bot_token).ok_or("the Vault can't open the token")?;
+    let res = app.http.get(url).timeout(Duration::from_secs(600)).bearer_auth(token).send().await.map_err(|_| "can't reach Slack")?;
+    // Without the scope, Slack answers with its login page.
+    let page = res.headers().get("content-type").and_then(|t| t.to_str().ok()).is_some_and(|t| t.starts_with("text/html"));
+    if !res.status().is_success() || page && f["mimetype"] != "text/html" {
+        return Err(SCOPES.into());
+    }
+    crate::files::save(app, bot_id, f["name"].as_str().unwrap_or("file"), Box::pin(res.bytes_stream())).await
+}
+
+/// Puts a Bot's file into the conversation.
+async fn send_file(app: &App, s: &Slack, via: &str, bot_id: &str, f: &Value) -> Result<(), String> {
+    let (channel, thread) = target(via).ok_or("no conversation")?;
+    let (path, f) = crate::files::find(app, bot_id, f["id"].as_str().unwrap_or("")).ok_or("it's gone")?;
+    let name = f["name"].as_str().unwrap_or("file");
+    let base = std::env::var("SLACK_API_URL").unwrap_or("https://slack.com/api".into());
+    let token = app.secret(&s.bot_token).ok_or("the Vault can't open the token")?;
+    let mut url = reqwest::Url::parse(&format!("{base}/files.getUploadURLExternal")).map_err(|e| e.to_string())?;
+    url.query_pairs_mut().append_pair("filename", name).append_pair("length", &f["size"].to_string());
+    let res = app.http.get(url).timeout(Duration::from_secs(20)).bearer_auth(token).send().await.map_err(|_| "can't reach Slack")?;
+    let v: Value = res.text().await.ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let Some(to) = v["upload_url"].as_str().filter(|_| v["ok"] == true) else {
+        return Err(if v["error"] == "missing_scope" { SCOPES.into() } else { format!("Slack said: {}", v["error"].as_str().unwrap_or("unknown error")) });
+    };
+    let data = tokio::fs::read(path).await.map_err(|e| e.to_string())?;
+    let sent = app.http.post(to).timeout(Duration::from_secs(600)).body(data).send().await.map_err(|_| "the upload to Slack was cut off")?;
+    if !sent.status().is_success() {
+        return Err("Slack didn't take the upload".into());
+    }
+    let mut done = json!({ "files": [{ "id": v["file_id"], "title": name }], "channel_id": channel });
+    if !thread.is_empty() {
+        done["thread_ts"] = json!(thread);
+    }
+    call(app, &s.bot_token, "files.completeUploadExternal", done).await.map(drop)
 }
 
 /// The user pressed a button on an approval card.
@@ -210,6 +273,16 @@ pub fn reply(app: &Arc<App>, via: &str, messages: &[Message]) {
     if !parts.is_empty() {
         tell(app, via, &parts.join("\n\n"));
     }
+    let files: Vec<(String, Value)> = messages.iter().flat_map(|m| m.files.iter().map(|f| (m.bot_id.clone(), f.clone()))).collect();
+    let (Some(s), false) = (config(app), files.is_empty()) else { return };
+    let (app, via) = (app.clone(), via.to_string());
+    tokio::spawn(async move {
+        for (bot, f) in files {
+            if let Err(e) = send_file(&app, &s, &via, &bot, &f).await {
+                tell(&app, &via, &format!("I made {}, but couldn't send it here: {e}. It's in SuperBot.", f["name"].as_str().unwrap_or("a file")));
+            }
+        }
+    });
 }
 
 fn bubble(m: &Message) -> Option<String> {

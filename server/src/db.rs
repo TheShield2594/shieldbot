@@ -38,6 +38,8 @@ pub struct Message {
     pub text: String,
     /// { title, options, picked? }
     pub question: Option<Value>,
+    /// Attached files: { id, name, size, kind }. See files.rs.
+    pub files: Vec<Value>,
     pub error: bool,
     /// "queued" | "running" | "done" for user and routine messages
     #[serde(skip)]
@@ -113,12 +115,14 @@ fn bot_row(r: &Row) -> rusqlite::Result<Bot> {
 
 fn message_row(r: &Row) -> rusqlite::Result<Message> {
     let q: Option<String> = r.get("question")?;
+    let files: Option<String> = r.get("files")?;
     Ok(Message {
         id: r.get("id")?,
         bot_id: r.get("bot_id")?,
         role: r.get("role")?,
         text: r.get("text")?,
         question: q.and_then(|s| serde_json::from_str(&s).ok()),
+        files: files.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
         error: r.get("error")?,
         status: r.get("status")?,
         from_bot: r.get("from_bot")?,
@@ -142,6 +146,55 @@ fn routine_row(r: &Row) -> rusqlite::Result<Routine> {
         last_run_at: r.get("last_run_at")?,
         created_at: r.get("created_at")?,
     })
+}
+
+/// Message search. Triggers keep it up to date.
+fn add_search(c: &Connection) -> rusqlite::Result<()> {
+    if c.query_row("SELECT 1 FROM sqlite_master WHERE name = 'messages_search'", [], |_| Ok(())).optional()?.is_some() {
+        return Ok(());
+    }
+    // What the chat shows: the text, a question's title, and file names.
+    let body = |m: &str| {
+        format!(
+            "{m}.text || CASE WHEN json_extract({m}.question, '$.approval') THEN '' ELSE coalesce(char(10) || json_extract({m}.question, '$.title'), '') END
+             || coalesce((SELECT char(10) || group_concat(json_extract(value, '$.name'), char(10)) FROM json_each({m}.files)), '')"
+        )
+    };
+    c.execute_batch(&format!(
+        "BEGIN;
+        CREATE VIRTUAL TABLE messages_search USING fts5(body, tokenize = 'unicode61 remove_diacritics 2');
+        CREATE TRIGGER messages_search_add AFTER INSERT ON messages BEGIN
+          INSERT INTO messages_search (rowid, body) VALUES (new.id, {});
+        END;
+        CREATE TRIGGER messages_search_delete AFTER DELETE ON messages BEGIN
+          DELETE FROM messages_search WHERE rowid = old.id;
+        END;
+        INSERT INTO messages_search (rowid, body) SELECT id, {} FROM messages;
+        COMMIT;",
+        body("new"),
+        body("messages")
+    ))
+}
+
+/// A consistent copy of a database that may be in use.
+pub fn copy(from: &std::path::Path, to: &std::path::Path) -> rusqlite::Result<()> {
+    let c = Connection::open_with_flags(from, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    c.busy_timeout(std::time::Duration::from_secs(30))?;
+    c.execute("VACUUM INTO ?", [to.to_string_lossy()]).map(drop)
+}
+
+/// Checks a restored database and makes it safe to start: work that was waiting back then
+/// must not run now. Says what's in it.
+pub fn check_copy(path: &std::path::Path) -> Result<String, String> {
+    let bad = |e: rusqlite::Error| format!("The database in this backup is damaged: {e}");
+    let c = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(bad)?;
+    let ok: String = c.query_row("PRAGMA integrity_check", [], |r| r.get(0)).map_err(bad)?;
+    if ok != "ok" {
+        return Err(format!("The database in this backup is damaged: {ok}"));
+    }
+    c.execute("UPDATE messages SET status = 'done' WHERE status IN ('queued', 'running')", []).map_err(bad)?;
+    let count = |t: &str, one: &str| c.query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get::<_, i64>(0)).map(|n| format!("{n} {one}{}", if n == 1 { "" } else { "s" })).map_err(bad);
+    Ok(format!("{} and {}", count("bots", "Bot")?, count("messages", "message")?))
 }
 
 impl Db {
@@ -198,6 +251,8 @@ impl Db {
         let _ = c.execute("ALTER TABLE routines ADD COLUMN mail_from TEXT", []);
         let _ = c.execute("ALTER TABLE routines ADD COLUMN mail_subject TEXT", []);
         let _ = c.execute("ALTER TABLE messages ADD COLUMN via TEXT", []);
+        let _ = c.execute("ALTER TABLE messages ADD COLUMN files TEXT", []);
+        add_search(&c)?;
         Ok(Db(Mutex::new(c)))
     }
 
@@ -251,12 +306,45 @@ impl Db {
 
     // Messages
 
-    pub fn messages(&self, bot_id: &str, limit: i64) -> Vec<Message> {
+    /// The newest messages before `before`, oldest first.
+    pub fn messages(&self, bot_id: &str, before: i64, limit: i64) -> Vec<Message> {
         let c = self.c();
         let mut s = c
-            .prepare("SELECT * FROM (SELECT * FROM messages WHERE bot_id = ? ORDER BY id DESC LIMIT ?) ORDER BY id")
+            .prepare("SELECT * FROM (SELECT * FROM messages WHERE bot_id = ? AND id < ? ORDER BY id DESC LIMIT ?) ORDER BY id")
             .unwrap();
-        s.query_map(params![bot_id, limit], message_row).unwrap().filter_map(Result::ok).collect()
+        s.query_map(params![bot_id, before, limit], message_row).unwrap().filter_map(Result::ok).collect()
+    }
+
+    pub fn messages_after(&self, bot_id: &str, after: i64, limit: i64) -> Vec<Message> {
+        let c = self.c();
+        let mut s = c.prepare("SELECT * FROM messages WHERE bot_id = ? AND id > ? ORDER BY id LIMIT ?").unwrap();
+        s.query_map(params![bot_id, after, limit], message_row).unwrap().filter_map(Result::ok).collect()
+    }
+
+    /// Messages with all these words, newest first. The last word may be unfinished.
+    pub fn search(&self, text: &str, bot_id: Option<&str>) -> Vec<Value> {
+        let words: Vec<String> = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).take(12).map(|w| format!("\"{w}\"")).collect();
+        if words.is_empty() {
+            return Vec::new();
+        }
+        let c = self.c();
+        let mut s = c
+            .prepare(
+                "SELECT m.id, m.bot_id, m.role, m.created_at, snippet(messages_search, 0, char(1), char(2), '…', 14)
+                 FROM messages_search JOIN messages m ON m.id = messages_search.rowid
+                 WHERE messages_search MATCH ?1 AND (?2 IS NULL OR m.bot_id = ?2) ORDER BY m.id DESC LIMIT 50",
+            )
+            .unwrap();
+        let row = |r: &Row| Ok(serde_json::json!({ "id": r.get::<_, i64>(0)?, "botId": r.get::<_, String>(1)?, "role": r.get::<_, String>(2)?, "at": r.get::<_, i64>(3)?, "text": r.get::<_, String>(4)? }));
+        s.query_map(params![words.join(" ") + "*", bot_id], row).unwrap().filter_map(Result::ok).collect()
+    }
+
+    /// Ids of all files in messages.
+    pub fn file_ids(&self) -> std::collections::HashSet<String> {
+        let c = self.c();
+        let mut s = c.prepare("SELECT files FROM messages WHERE files IS NOT NULL").unwrap();
+        let lists = s.query_map([], |r| r.get::<_, String>(0)).unwrap().filter_map(Result::ok);
+        lists.filter_map(|l| serde_json::from_str::<Vec<Value>>(&l).ok()).flatten().filter_map(|f| f["id"].as_str().map(String::from)).collect()
     }
 
     pub fn last_message(&self, bot_id: &str) -> Option<Message> {
@@ -281,10 +369,20 @@ impl Db {
 
     #[allow(clippy::too_many_arguments)]
     pub fn add_message_from(&self, bot_id: &str, role: &str, text: &str, question: Option<&Value>, error: bool, status: Option<&str>, from_bot: Option<&str>) -> Message {
+        self.insert(bot_id, role, text, question, error, status, from_bot, &[])
+    }
+
+    pub fn add_message_files(&self, bot_id: &str, role: &str, text: &str, status: Option<&str>, files: &[Value]) -> Message {
+        self.insert(bot_id, role, text, None, false, status, None, files)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert(&self, bot_id: &str, role: &str, text: &str, question: Option<&Value>, error: bool, status: Option<&str>, from_bot: Option<&str>, files: &[Value]) -> Message {
+        let files = (!files.is_empty()).then(|| Value::from(files.to_vec()).to_string());
         let c = self.c();
         c.execute(
-            "INSERT INTO messages (bot_id, role, text, question, error, status, from_bot, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            params![bot_id, role, text, question.map(|q| q.to_string()), error, status, from_bot, now()],
+            "INSERT INTO messages (bot_id, role, text, question, error, status, from_bot, files, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![bot_id, role, text, question.map(|q| q.to_string()), error, status, from_bot, files, now()],
         )
         .unwrap();
         let id = c.last_insert_rowid();

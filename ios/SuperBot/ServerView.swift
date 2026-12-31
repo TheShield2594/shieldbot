@@ -52,7 +52,7 @@ struct WebView: UIViewRepresentable {
         view.configuration.userContentController.removeAllScriptMessageHandlers()
     }
 
-    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandlerWithReply {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandlerWithReply, WKDownloadDelegate {
         private let parent: WebView
         private weak var view: WKWebView?
         private var loaded = false
@@ -102,8 +102,51 @@ struct WebView: UIViewRepresentable {
             }
         }
 
+        // Files and backups: save to a private folder, then offer Apple's share sheet (Save to Files, AirDrop, Mail).
+        private var saved: [ObjectIdentifier: URL] = [:]
+
+        func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+            download.delegate = self
+        }
+
+        func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename name: String, completionHandler: @escaping (URL?) -> Void) {
+            guard ((response as? HTTPURLResponse)?.statusCode ?? 200) < 300 else {
+                completionHandler(nil)
+                return note("The file isn't there any more.")
+            }
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            do { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) } catch { return completionHandler(nil) }
+            let file = folder.appendingPathComponent(name)
+            saved[ObjectIdentifier(download)] = file
+            completionHandler(file)
+        }
+
+        func downloadDidFinish(_ download: WKDownload) {
+            guard let file = saved.removeValue(forKey: ObjectIdentifier(download)) else { return }
+            guard let view, let root = view.window?.rootViewController, root.presentedViewController == nil else { return }
+            let sheet = UIActivityViewController(activityItems: [file], applicationActivities: nil)
+            sheet.completionWithItemsHandler = { _, _, _, _ in try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+            // iPads need to know where the sheet points.
+            sheet.popoverPresentationController?.sourceView = view
+            sheet.popoverPresentationController?.sourceRect = CGRect(x: view.bounds.midX, y: view.bounds.midY, width: 0, height: 0)
+            sheet.popoverPresentationController?.permittedArrowDirections = []
+            root.present(sheet, animated: true)
+        }
+
+        func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+            guard let file = saved.removeValue(forKey: ObjectIdentifier(download)) else { return }
+            try? FileManager.default.removeItem(at: file.deletingLastPathComponent())
+            note("The download didn't finish. \(error.localizedDescription)")
+        }
+
+        private func note(_ message: String) {
+            guard let view else { return }
+            show(message, on: view, buttons: [("OK", {})], blocked: {})
+        }
+
         // Navigation: the server stays in the app, other sites open in Safari.
         func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+            if action.shouldPerformDownload, let url = action.request.url, isServer(host: url.host, port: url.port) { return decisionHandler(.download) }
             guard let url = action.request.url, action.targetFrame?.isMainFrame == true, url.scheme == "https" || url.scheme == "http",
                   !isServer(host: url.host, port: url.port) else { return decisionHandler(.allow) }
             UIApplication.shared.open(url)

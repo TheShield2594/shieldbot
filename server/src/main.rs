@@ -3,11 +3,13 @@
 
 mod adapters;
 mod approvals;
+mod backup;
 mod composio;
 mod connect;
 mod cron;
 mod db;
 mod directory;
+mod files;
 mod login;
 mod mail;
 mod oauth;
@@ -90,10 +92,25 @@ fn main() {
         std::env::remove_var("VAULT_KEY");
         std::env::remove_var("APNS_KEY");
     }
-    tokio::runtime::Runtime::new().expect("start runtime").block_on(serve(secrets.0, secrets.1, secrets.2));
+    let abs = |p: String| std::path::absolute(p).expect("bad path");
+    let places = backup::Places {
+        data: abs(env("DATA_DIR", "data")),
+        workspace: abs(env("WORKSPACE_DIR", "workspace")),
+        home: abs(env("HOME", "/")),
+        daily: Some(env("BACKUP_DIR", "")).filter(|d| !d.is_empty()).map(abs),
+    };
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if !args.is_empty() {
+        if let Err(e) = backup::command(&args, &places, vault::Vault::new(&secrets.1).as_ref()) {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    tokio::runtime::Runtime::new().expect("start runtime").block_on(serve(places, secrets.0, secrets.1, secrets.2));
 }
 
-async fn serve(password: String, vault_key: String, apns_key: String) {
+async fn serve(places: backup::Places, password: String, vault_key: String, apns_key: String) {
     let port: u16 = env("PORT", "3000").parse().expect("PORT must be a number");
     let host = env("HOST", "127.0.0.1");
     let default_harness = env("DEFAULT_HARNESS", "claude");
@@ -111,11 +128,13 @@ async fn serve(password: String, vault_key: String, apns_key: String) {
     let _ = LOGIN.set(Login::new(password));
     WEB_DIR.set(std::env::var("WEB_DIR").ok().map(PathBuf::from)).unwrap();
 
-    let abs = |p: String| std::path::absolute(p).expect("bad path");
-    let data_dir = abs(env("DATA_DIR", "data"));
-    let workspace = abs(env("WORKSPACE_DIR", "workspace"));
+    let (data_dir, workspace) = (places.data.clone(), places.workspace.clone());
     std::fs::create_dir_all(&data_dir).expect("create DATA_DIR");
     std::fs::create_dir_all(&workspace).expect("create WORKSPACE_DIR");
+    let _lock = backup::lock(&data_dir).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(1);
+    });
     let db = Db::open(&data_dir.join("app.sqlite")).expect("open database");
 
     let apple = push::Apple::new(&apns_key, env("APNS_KEY_ID", ""), env("APNS_TEAM_ID", ""), env("APNS_TOPIC", "")).unwrap_or_else(|e| {
@@ -133,7 +152,7 @@ async fn serve(password: String, vault_key: String, apns_key: String) {
         token_secret: random_bytes(24).iter().map(|x| format!("{x:02x}")).collect(),
         run_timeout: Duration::from_secs(60 * env("RUN_TIMEOUT_MINUTES", "60").parse::<u64>().unwrap_or(60)),
         default_harness,
-    }, vault::Vault::new(&vault_key), apple, screens);
+    }, places, vault::Vault::new(&vault_key), apple, screens);
 
     // First start: create the primary Bot.
     if app.db.bots().is_empty() {
@@ -149,6 +168,12 @@ async fn serve(password: String, vault_key: String, apns_key: String) {
         .route("/bots", get(list_bots).post(create_bot))
         .route("/bots/{id}", patch(update_bot).delete(delete_bot))
         .route("/bots/{id}/messages", get(list_messages).post(send_message))
+        .route("/bots/{id}/files", post(upload).layer(axum::extract::DefaultBodyLimit::disable()))
+        .route("/bots/{id}/files/{file}", get(file))
+        .route("/share", post(share))
+        .route("/search", get(search))
+        .route("/backup", get(backup_status))
+        .route("/backup/download", get(backup_download))
         .route("/bots/{id}/read", post(mark_read))
         .route("/bots/{id}/stop", post(stop_bot))
         .route("/bots/{id}/routines", get(list_routines).post(create_routine))
@@ -198,6 +223,7 @@ async fn serve(password: String, vault_key: String, apns_key: String) {
     cron::start(app.clone());
     mail::start(app.clone());
     slack::start(app.clone());
+    backup::start(app.clone(), env("BACKUP_KEEP", "7").parse().unwrap_or(7));
     if app.screens.is_some() {
         let app = app.clone();
         tokio::spawn(async move {
@@ -265,9 +291,9 @@ fn bot_may(app: &App, bot: &db::Bot, method: &str, path: &str) -> bool {
     let own = |id: &str| app.db.routine(id).is_some_and(|r| r.bot_id == bot.id);
     match (method, p.as_slice()) {
         ("GET", ["api", "bots" | "secrets"]) => true,
-        ("GET" | "POST", ["api", "bots", id, "routines"]) => *id == bot.id,
+        ("GET" | "POST", ["api", "bots", id, "routines"]) | ("POST", ["api", "bots", id, "files"]) => *id == bot.id,
         ("PATCH" | "DELETE", ["api", "routines", id]) | ("POST", ["api", "routines", id, "run"]) => own(id),
-        ("POST", ["api", "ask" | "handoff" | "guard" | "approve"] | ["api", "secrets", "run"]) => true,
+        ("POST", ["api", "ask" | "handoff" | "guard" | "approve" | "share"] | ["api", "secrets", "run"]) => true,
         (_, ["mcp", _]) => true,
         _ => false,
     }
@@ -493,6 +519,7 @@ async fn delete_bot(State(app): State<AppState>, Path(id): Path<String>) -> Res 
         screens.remove(&id).await;
     }
     app.db.delete_bot(&id);
+    let _ = std::fs::remove_dir_all(files::dir(&app).join(&id));
     app.send(json!({ "type": "botDeleted", "botId": id }));
     Ok(Json(json!({ "ok": true })))
 }
@@ -512,14 +539,72 @@ async fn stop_bot(State(app): State<AppState>, Path(id): Path<String>) -> Res {
 
 // Messages
 
-async fn list_messages(State(app): State<AppState>, Path(id): Path<String>) -> Res {
+type Query = axum::extract::Query<std::collections::HashMap<String, String>>;
+
+/// The newest 200, or a page `before`, `after`, or `around` a message.
+async fn list_messages(State(app): State<AppState>, Path(id): Path<String>, q: Query) -> Res {
     need_bot(&app, &id)?;
-    Ok(Json(json!(app.db.messages(&id, 200))))
+    let at = |k: &str| q.get(k).and_then(|v| v.parse::<i64>().ok());
+    let list = match (at("before"), at("after"), at("around")) {
+        (Some(b), ..) => app.db.messages(&id, b, 100),
+        (_, Some(a), _) => app.db.messages_after(&id, a, 100),
+        (.., Some(m)) => [app.db.messages(&id, m, 50), app.db.messages_after(&id, m - 1, 100)].concat(),
+        _ => app.db.messages(&id, i64::MAX, 200),
+    };
+    Ok(Json(json!(list)))
+}
+
+async fn search(State(app): State<AppState>, q: Query) -> Res {
+    Ok(Json(json!(app.db.search(q.get("q").map_or("", String::as_str), q.get("bot").map(String::as_str)))))
+}
+
+// Files
+
+async fn upload(State(app): State<AppState>, Path(id): Path<String>, q: Query, body: axum::body::Body) -> Res<(StatusCode, Json<Value>)> {
+    need_bot(&app, &id)?;
+    let name = q.get("name").map_or("", String::as_str);
+    Ok((StatusCode::CREATED, Json(files::save(&app, &id, name, body.into_data_stream()).await.map_err(bad)?)))
+}
+
+async fn file(State(app): State<AppState>, Path((id, file)): Path<(String, String)>, q: Query, h: HeaderMap) -> Result<Response, ApiError> {
+    let (path, info) = files::find(&app, &id, &file).ok_or_else(|| not_found("File"))?;
+    let range = h.get(header::RANGE).and_then(|v| v.to_str().ok());
+    files::serve(path, &info, range, q.contains_key("download")).await.map_err(bad)
+}
+
+/// `botctl send`: a Bot puts files it uploaded into its chat.
+async fn share(State(app): State<AppState>, caller: Option<Extension<Caller>>, Json(v): Json<Value>) -> Res {
+    let bot = calling(caller)?;
+    let list = files::pick(&app, &bot.id, &v["files"]).map_err(bad)?;
+    if list.is_empty() {
+        return Err(bad("Name at least one file"));
+    }
+    let m = app.db.add_message_files(&bot.id, "bot", "", None, &list);
+    app.db.update_bot(&bot.id, BotPatch { unread: Some(true), ..Default::default() });
+    app.push_message(&m);
+    Ok(Json(json!({ "ok": true })))
+}
+
+// Backups
+
+async fn backup_status(State(app): State<AppState>) -> Json<Value> {
+    Json(backup::status(&app))
+}
+
+async fn backup_download(State(app): State<AppState>) -> impl IntoResponse {
+    let headers = [
+        (header::CONTENT_TYPE, "application/gzip".to_string()),
+        (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{}\"", backup::file_name())),
+        (header::CACHE_CONTROL, "no-store".into()),
+        (header::HeaderName::from_static("x-accel-buffering"), "no".into()),
+    ];
+    (headers, backup::download(app))
 }
 
 async fn send_message(State(app): State<AppState>, Path(id): Path<String>, Json(v): Json<Value>) -> Res<(StatusCode, Json<Value>)> {
     need_bot(&app, &id)?;
-    let text = v["text"].as_str().map(str::trim).filter(|t| !t.is_empty()).ok_or_else(|| bad("Text is required"))?;
+    let list = files::pick(&app, &id, &v["files"]).map_err(bad)?;
+    let text = v["text"].as_str().map(str::trim).filter(|t| !t.is_empty() || !list.is_empty()).ok_or_else(|| bad("Text is required"))?;
     let text: String = text.chars().take(100_000).collect();
     // Answering an approval card: the waiting action runs or doesn't. It isn't a chat message.
     if let Some(m) = v["answer"]["messageId"].as_i64().and_then(|mid| app.db.message(mid)).filter(|m| m.bot_id == id)
@@ -545,7 +630,7 @@ async fn send_message(State(app): State<AppState>, Path(id): Path<String>, Json(
         let _ = tx.send(text);
         return Ok((StatusCode::ACCEPTED, Json(json!(msg))));
     }
-    let msg = app.db.add_message(&id, "user", &text, None, false, Some("queued"));
+    let msg = app.db.add_message_files(&id, "user", &text, Some("queued"), &list);
     app.push_message(&msg);
     app.enqueue(msg.clone());
     Ok((StatusCode::ACCEPTED, Json(json!(msg))))
@@ -820,7 +905,6 @@ async fn delete_hub(State(app): State<AppState>) -> Json<Value> {
     Json(composio::status(&app))
 }
 
-type Query = axum::extract::Query<std::collections::HashMap<String, String>>;
 
 async fn hub_apps(State(app): State<AppState>, q: Query) -> Res {
     let search: String = q.get("q").map_or("", |s| s.trim()).chars().take(60).collect();

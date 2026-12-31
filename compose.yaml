@@ -16,6 +16,8 @@ services:
       PORT: "3000"
       DATA_DIR: /data
       WORKSPACE_DIR: /workspace
+      # One a day. Set BACKUP_FOLDER to a folder on another disk: docs/backup.md
+      BACKUP_DIR: /backups
       AGENT_BROWSER_SKILLS_DIR: /opt/computer/share/agent-browser-skills
       AUTH_PASSWORD: ${AUTH_PASSWORD:?set AUTH_PASSWORD in .env}
     ports:
@@ -25,6 +27,7 @@ services:
       - data:/data
       - workspace:/workspace
       - home:/home/bot
+      - ${BACKUP_FOLDER:-backups}:/backups
     security_opt:
       - no-new-privileges:true
       # Docker's default rules, plus what Chromium needs for its own sandbox.
@@ -35,3 +38,4 @@ volumes:
   data:
   workspace:
   home:
+  backups:

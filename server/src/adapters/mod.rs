@@ -46,6 +46,9 @@ pub struct RunInput {
     pub state_dir: PathBuf,
 }
 
+/// Where the harnesses keep their sessions, inside the home folder. For backups. Pi's are in `state_dir`.
+pub const SESSIONS: [&str; 2] = [".claude/projects", ".codex/sessions"];
+
 pub trait Adapter: Send {
     fn bin(&self) -> &'static str;
     /// Command-line arguments. May emit events up front (e.g. a session id it chose).

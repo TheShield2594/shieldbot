@@ -61,6 +61,7 @@ pub struct App {
     pub renewing: tokio::sync::Mutex<()>,
     /// How the Slack and email connections are doing, for Settings.
     links: Mutex<HashMap<&'static str, String>>,
+    pub places: crate::backup::Places,
     pub hub: crate::composio::Hub,
     pub slack_changed: tokio::sync::Notify,
     pub mail_changed: tokio::sync::Notify,
@@ -71,10 +72,10 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(db: Db, cfg: Config, vault: Option<Vault>, apple: Option<crate::push::Apple>, screens: Option<Screens>) -> Arc<App> {
+    pub fn new(db: Db, cfg: Config, places: crate::backup::Places, vault: Option<Vault>, apple: Option<crate::push::Apple>, screens: Option<Screens>) -> Arc<App> {
         // No redirects: they could carry an app's token to another site.
         let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().expect("HTTP client");
-        Arc::new(App { db, cfg, vault, apple, http, tx: broadcast::channel(1024).0, screens, logins: Mutex::default(), renewing: Default::default(), links: Mutex::default(), hub: Default::default(), slack_changed: Default::default(), mail_changed: Default::default(), bots: Mutex::default(), waiters: Mutex::default(), closing: AtomicBool::new(false) })
+        Arc::new(App { db, cfg, places, vault, apple, http, tx: broadcast::channel(1024).0, screens, logins: Mutex::default(), renewing: Default::default(), links: Mutex::default(), hub: Default::default(), slack_changed: Default::default(), mail_changed: Default::default(), bots: Mutex::default(), waiters: Mutex::default(), closing: AtomicBool::new(false) })
     }
 
     pub fn set_link(&self, name: &'static str, status: &str) {
@@ -109,7 +110,7 @@ impl App {
         let preview = last.map(|m| {
             let t: String = m.text.chars().filter(|c| !"#*_`>[]".contains(*c)).collect();
             let t = adapters::short(&t);
-            if t.is_empty() { m.question.and_then(|q| q["title"].as_str().map(String::from)).unwrap_or_default() } else { t }
+            if t.is_empty() { m.question.and_then(|q| q["title"].as_str().map(String::from)).unwrap_or_else(|| crate::files::names(&m.files)) } else { t }
         });
         let mut v = json!({
             "id": b.id, "name": b.name, "color": b.color, "shape": b.shape, "harness": b.harness, "model": b.model, "effort": b.effort,
@@ -197,8 +198,9 @@ impl App {
             if msg.role == "peer" {
                 self.answer_peer(&msg, before);
             } else if let Some(m) = self.db.last_message(&bot_id).filter(|m| m.id > before && m.role == "bot") {
-                let title = m.question.as_ref().and_then(|q| q["title"].as_str()).unwrap_or("Done.");
-                crate::push::notify(&self, &bot_id, if m.text.is_empty() { title } else { &m.text });
+                let title = m.question.as_ref().and_then(|q| q["title"].as_str()).map(String::from);
+                let title = title.or(Some(crate::files::names(&m.files)).filter(|n| !n.is_empty())).unwrap_or("Done.".into());
+                crate::push::notify(&self, &bot_id, if m.text.is_empty() { &title } else { &m.text });
             }
         }
         self.send(json!({ "type": "status", "botId": bot_id, "working": false }));
@@ -215,7 +217,7 @@ impl App {
             "routine" => format!("(Routine) {}", msg.text),
             "peer" => format!("(Message from {}, another Bot. Your reply goes back to them, not the user.)\n\n{}", from(), msg.text),
             "reply" => format!("(Reply from {} to what you asked earlier. Tell the user what matters.)\n\n{}", from(), msg.text),
-            _ => msg.text.clone(),
+            _ => [msg.text.clone(), crate::files::prompt(self, &bot.id, &msg.files)].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n\n"),
         };
 
         for attempt in 0..2 {
@@ -404,7 +406,7 @@ impl App {
             None => vec![Action::new(tool, input)],
         };
         let path = |p: PathBuf| p.display().to_string();
-        let open = [path(self.bot_dir(&bot.id)), path(self.user_file()), path(self.skills_dir())];
+        let open = [path(self.bot_dir(&bot.id)), path(self.user_file()), path(self.skills_dir()), path(crate::files::dir(self).join(&bot.id))];
         let policy = Policy { strict: bot.approvals == "strict", rules: &self.db.rules(), data_dir: &path(self.cfg.data_dir.clone()), open: &open };
         let asks: Vec<(&Action, String)> = actions.iter().filter_map(|a| approvals::review(a, &policy).map(|why| (a, why))).collect();
         let (tool, detail, mut why, always) = match asks.as_slice() {
@@ -612,6 +614,11 @@ They talk to you in a chat app, like messaging a coworker. Finish work end to en
 ## Your computer
 - You run on a Linux computer shared with the user's other Bots. Your working folder is {ws}.
 - Files, browser sign-ins, and credentials on it are shared by all Bots. Keep durable work in clear project folders.
+
+## Files
+- The user can attach files. You get their paths. They are read-only: copy one to your working folder before you change it.
+- To give the user a file, run: {botctl} send "<path>". It appears in the chat, where they can open and save it. Do this for every file they asked for: they can't open paths on this computer.
+- Images, PDFs, web pages, video, audio, and text open right in the chat. Put everything a web page needs into its one HTML file.
 
 ## Memory
 - Your memory file: {mem_path}. It holds your job, the user's rules and preferences for you, and a short dated log of important work.
