@@ -71,6 +71,8 @@ set -a; . ./.env; set +a
 
 Then open the web app and say hi to SuperBot. Install and log in to the agent CLIs you want (`claude`, `codex`, `pi`) as the same user that runs `botd`.
 
+Or use Docker (no Bot screens yet): `cp .env.example .env`, set `AUTH_PASSWORD`, then `docker compose up -d --build`. See [Docker](docs/docker.md).
+
 Deploying on a VPS: see [Backend](docs/backend.md).
 
 ## Harness agnostic
@@ -102,6 +104,7 @@ Details: [VM specs](docs/background/grok-bot-computer-specs.md) and [running man
 - [Grok Bot reference](docs/grok-bot-reference.md): what we are rebuilding.
 - [Architecture](docs/architecture.md): the plan and open decisions.
 - [Backend](docs/backend.md): how the server works, and how to run and deploy it.
+- [Docker](docs/docker.md): run it in a container.
 
 ## Status
 

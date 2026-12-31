@@ -1,0 +1,28 @@
+# Setup: docs/docker.md
+name: superbot
+services:
+  superbot:
+    build: .
+    image: superbot
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      # Paths and ports inside the container. These win over .env.
+      HOST: 0.0.0.0
+      PORT: "3000"
+      DATA_DIR: /data
+      WORKSPACE_DIR: /workspace
+      AUTH_PASSWORD: ${AUTH_PASSWORD:?set AUTH_PASSWORD in .env}
+    ports:
+      # This machine only. Put an HTTPS proxy in front for remote access.
+      - "127.0.0.1:${PORT:-3000}:3000"
+    volumes:
+      - data:/data
+      - workspace:/workspace
+      - home:/home/bot
+    security_opt:
+      - no-new-privileges:true
+volumes:
+  data:
+  workspace:
+  home:
