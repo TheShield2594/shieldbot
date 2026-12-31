@@ -1,0 +1,277 @@
+//! Slack: message a Bot in a DM, or mention it in a channel. Uses Socket Mode, an outgoing
+//! connection, so it needs no public address. Only one Slack member, the user, is obeyed.
+
+use crate::db::Message;
+use crate::runner::App;
+use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio_tungstenite::{connect_async_tls_with_config, tungstenite::Message as Frame, Connector};
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Slack {
+    /// The Bot that answers.
+    pub bot: String,
+    /// The user's Slack member ID. Everyone else is refused.
+    pub member: String,
+    /// Vault secrets: the xoxb- and xapp- tokens.
+    pub bot_token: String,
+    pub app_token: String,
+}
+
+pub fn config(app: &App) -> Option<Slack> {
+    serde_json::from_str(&app.db.value("slack")?).ok()
+}
+
+/// Calls Slack's API with one of the two tokens.
+async fn call(app: &App, secret: &str, method: &str, body: Value) -> Result<Value, String> {
+    let base = std::env::var("SLACK_API_URL").unwrap_or("https://slack.com/api".into());
+    let token = app.secret(secret).ok_or_else(|| format!("The Vault can't open {secret}"))?;
+    let req = app.http.post(format!("{base}/{method}")).timeout(Duration::from_secs(20)).bearer_auth(token);
+    let res = req.header("content-type", "application/json; charset=utf-8").body(body.to_string()).send().await.map_err(|_| "Can't reach Slack")?;
+    let v: Value = res.text().await.ok().and_then(|t| serde_json::from_str(&t).ok()).ok_or("Slack sent an unreadable answer")?;
+    if v["ok"] == true { Ok(v) } else { Err(format!("Slack said: {}", v["error"].as_str().unwrap_or("unknown error"))) }
+}
+
+/// Tries both tokens, so mistakes show up in Settings right away.
+pub async fn check(app: &App, s: &Slack) -> Result<(), String> {
+    call(app, &s.bot_token, "auth.test", json!({})).await.map_err(|e| format!("Bot token: {e}"))?;
+    call(app, &s.app_token, "apps.connections.open", json!({})).await.map_err(|e| format!("App token: {e}"))?;
+    Ok(())
+}
+
+pub fn start(app: Arc<App>) {
+    tokio::spawn(async move {
+        // Slack repeats events it thinks we missed.
+        let mut seen = VecDeque::new();
+        let mut pause = 1;
+        loop {
+            let Some(s) = config(&app) else {
+                app.set_link("slack", "");
+                app.slack_changed.notified().await;
+                continue;
+            };
+            app.set_link("slack", "Connecting");
+            let began = std::time::Instant::now();
+            let end = tokio::select! {
+                r = listen(&app, &s, &mut seen) => r,
+                _ = app.slack_changed.notified() => { pause = 1; continue }
+            };
+            if began.elapsed() > Duration::from_secs(60) {
+                pause = 1;
+            }
+            if let Err(e) = end {
+                eprintln!("Slack: {e}");
+                app.set_link("slack", &e);
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(pause), app.slack_changed.notified()).await;
+            pause = (pause * 2).min(300);
+        }
+    });
+}
+
+async fn listen(app: &Arc<App>, s: &Slack, seen: &mut VecDeque<String>) -> Result<(), String> {
+    let open = call(app, &s.app_token, "apps.connections.open", json!({})).await?;
+    let url = open["url"].as_str().ok_or("Slack sent no address")?;
+    let connect = connect_async_tls_with_config(url, None, false, Some(Connector::Rustls(crate::mail::tls()?)));
+    let (mut ws, _) = tokio::time::timeout(Duration::from_secs(20), connect).await.map_err(|_| "Slack took too long")?.map_err(|e| e.to_string())?;
+    loop {
+        // Slack pings often. Silence means the connection died.
+        let frame = tokio::time::timeout(Duration::from_secs(120), ws.next()).await.map_err(|_| "Lost the connection to Slack")?;
+        let text = match frame {
+            None | Some(Ok(Frame::Close(_))) => return Ok(()),
+            Some(Err(e)) => return Err(e.to_string()),
+            Some(Ok(Frame::Text(t))) => t,
+            Some(Ok(_)) => continue,
+        };
+        let Ok(v) = serde_json::from_str::<Value>(text.as_str()) else { continue };
+        if let Some(id) = v["envelope_id"].as_str() {
+            ws.send(Frame::text(json!({ "envelope_id": id }).to_string())).await.map_err(|e| e.to_string())?;
+        }
+        match v["type"].as_str() {
+            Some("hello") => app.set_link("slack", "Connected"),
+            Some("disconnect") => return Ok(()), // Slack moves connections now and then
+            Some("events_api") => {
+                let id = v["payload"]["event_id"].as_str().unwrap_or("").to_string();
+                if !seen.contains(&id) {
+                    seen.push_back(id);
+                    if seen.len() > 500 {
+                        seen.pop_front();
+                    }
+                    message(app, s, &v["payload"]["event"]);
+                }
+            }
+            Some("interactive") => press(app, s, &v["payload"]),
+            _ => {}
+        }
+    }
+}
+
+/// Someone wrote to the Bot.
+fn message(app: &Arc<App>, s: &Slack, e: &Value) {
+    let dm = e["type"] == "message" && e["channel_type"] == "im";
+    let mention = e["type"] == "app_mention";
+    // Edits, joins, and the like have a subtype. A message with a file is still a message.
+    let plain = e["subtype"].is_null() || e["subtype"] == "file_share";
+    if !(dm || mention) || !plain || !e["bot_id"].is_null() {
+        return;
+    }
+    let (Some(from), Some(channel), Some(ts)) = (e["user"].as_str(), e["channel"].as_str(), e["ts"].as_str()) else { return };
+    // Channels: answer in a thread. DMs: only if the user started one.
+    let thread = e["thread_ts"].as_str().or(mention.then_some(ts)).unwrap_or("");
+    let via = format!("slack:{channel}:{thread}");
+    if from != s.member {
+        if dm {
+            tell(app, &via, &format!("I only answer my owner. If that's you, set your member ID to {from} in SuperBot's Settings, under Connections."));
+        }
+        return;
+    }
+    let mut text = plain_text(e["text"].as_str().unwrap_or(""));
+    if e["files"].as_array().is_some_and(|f| !f.is_empty()) {
+        text.push_str("\n\n(The user attached files in Slack. You can't open them. Ask them to send files another way.)");
+    }
+    let text = text.trim();
+    let Some(bot) = app.db.bot(&s.bot).or_else(|| app.db.bots().into_iter().find(|b| b.primary)) else { return };
+    if text.is_empty() {
+        return;
+    }
+    if text.eq_ignore_ascii_case("stop") {
+        app.stop(&bot.id);
+        return tell(app, &via, "Stopping.");
+    }
+    if app.queued(&bot.id) >= 20 {
+        return tell(app, &via, "I have too much queued. Try again later.");
+    }
+    let m = app.db.add_message(&bot.id, "user", text, None, false, Some("queued"));
+    app.db.set_via(m.id, &via);
+    app.push_message(&m);
+    app.enqueue(Message { via: Some(via), ..m });
+}
+
+/// The user pressed a button on an approval card.
+fn press(app: &Arc<App>, s: &Slack, p: &Value) {
+    if p["type"] != "block_actions" || p["user"]["id"] != s.member.as_str() {
+        return;
+    }
+    let Some((id, option)) = p["actions"][0]["value"].as_str().and_then(|v| v.split_once(':')) else { return };
+    let (Ok(id), Ok(option)) = (id.parse::<i64>(), option.parse::<u64>()) else { return };
+    let Some(m) = app.db.message(id) else { return };
+    let q = m.question.clone().unwrap_or_default();
+    let Some(label) = q["options"][option as usize].as_str().filter(|_| q["approval"] == true) else { return };
+    let ok = app.answer_approval(&m, option);
+    let result = if ok { format!("{}: {label}", q["tool"].as_str().unwrap_or("Action")) } else { "This card has expired.".into() };
+    let body = json!({ "channel": p["container"]["channel_id"], "ts": p["container"]["message_ts"], "text": result, "blocks": [plain_block(&result)] });
+    let (app, token) = (app.clone(), s.bot_token.clone());
+    tokio::spawn(async move {
+        if let Err(e) = call(&app, &token, "chat.update", body).await {
+            eprintln!("Slack: {e}");
+        }
+    });
+}
+
+/// Plain, so nothing in a command can restyle the card.
+fn plain_block(text: &str) -> Value {
+    json!({ "type": "section", "text": { "type": "plain_text", "text": text, "emoji": false } })
+}
+
+fn target(via: &str) -> Option<(&str, &str)> {
+    via.strip_prefix("slack:")?.split_once(':')
+}
+
+fn post(app: &Arc<App>, via: &str, mut body: Value) {
+    let (Some((channel, thread)), Some(s)) = (target(via), config(app)) else { return };
+    body["channel"] = json!(channel);
+    if !thread.is_empty() {
+        body["thread_ts"] = json!(thread);
+    }
+    let app = app.clone();
+    tokio::spawn(async move {
+        if let Err(e) = call(&app, &s.bot_token, "chat.postMessage", body).await {
+            eprintln!("Slack: {e}");
+        }
+    });
+}
+
+/// Sends Markdown text to where a message came from.
+pub fn tell(app: &Arc<App>, via: &str, text: &str) {
+    const LIMIT: usize = 11_000; // Slack takes 12,000
+    let cut = text.chars().count() > LIMIT;
+    let text: String = text.chars().take(LIMIT).collect();
+    let more = if cut { "\n\n(The rest is in SuperBot.)" } else { "" };
+    post(app, via, json!({ "markdown_text": format!("{text}{more}") }));
+}
+
+/// The Bot's answer to a message from Slack.
+pub fn reply(app: &Arc<App>, via: &str, messages: &[Message]) {
+    let parts: Vec<String> = messages.iter().filter_map(bubble).collect();
+    if !parts.is_empty() {
+        tell(app, via, &parts.join("\n\n"));
+    }
+}
+
+fn bubble(m: &Message) -> Option<String> {
+    let Some(q) = &m.question else { return Some(m.text.clone()).filter(|t| !t.is_empty()) };
+    // Already sent while the Bot was waiting.
+    if q["approval"] == true || q["handoff"] == true {
+        return None;
+    }
+    let options: Vec<String> = q["options"].as_array().into_iter().flatten().filter_map(|o| Some(format!("- {}", o.as_str()?))).collect();
+    Some(format!("{}\n\n**{}**\n{}", m.text, q["title"].as_str().unwrap_or(""), options.join("\n")).trim().to_string())
+}
+
+/// An approval card with buttons. An action too long to show in full must be read in SuperBot.
+pub fn card(app: &Arc<App>, via: &str, m: &Message) {
+    let q = m.question.clone().unwrap_or_default();
+    let get = |k: &str| q[k].as_str().unwrap_or("").to_string();
+    let title = format!("{} {}", get("title"), get("tool"));
+    let detail = get("detail");
+    if detail.chars().count() > 2500 {
+        return tell(app, via, "I need your OK for something too long to show here. Open SuperBot to read it and answer.");
+    }
+    let buttons: Vec<Value> = q["options"].as_array().into_iter().flatten().filter_map(Value::as_str).enumerate()
+        .map(|(i, o)| json!({ "type": "button", "action_id": format!("option{i}"), "value": format!("{}:{i}", m.id), "text": { "type": "plain_text", "text": o } }))
+        .collect();
+    let mut blocks = vec![plain_block(&title.chars().take(2900).collect::<String>())];
+    if !detail.is_empty() {
+        blocks.push(plain_block(&detail));
+    }
+    blocks.push(json!({ "type": "actions", "elements": buttons }));
+    post(app, via, json!({ "text": "I need your OK.", "blocks": blocks }));
+}
+
+/// Slack's text format back to plain text: `<https://x|label>`, `<@U1>`, `&lt;`.
+fn plain_text(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(i) = rest.find('<') {
+        out.push_str(&rest[..i]);
+        let Some(len) = rest[i..].find('>') else {
+            rest = &rest[i..];
+            break;
+        };
+        let tag = &rest[i + 1..i + len];
+        rest = &rest[i + len + 1..];
+        match tag.split_once('|') {
+            _ if tag.starts_with('@') => {}
+            Some((link, _)) if link.starts_with("http") => out.push_str(link),
+            Some((_, label)) => out.push_str(label),
+            None => out.push_str(tag),
+        }
+    }
+    out.push_str(rest);
+    out.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&").trim().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn text() {
+        use super::plain_text;
+        assert_eq!(plain_text("<@U1> look at <https://a.example/?x=1&amp;y=2|this> in <#C1|general>"), "look at https://a.example/?x=1&y=2 in general");
+        assert_eq!(plain_text("1 &lt; 2 &amp;lt;"), "1 < 2 &lt;");
+        assert_eq!(plain_text("a <b"), "a <b");
+    }
+}

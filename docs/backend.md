@@ -68,6 +68,8 @@ All JSON. Browser auth: a cookie from `POST /login`. Scripts: HTTP Basic with an
 - `GET|POST /api/bots/:id/routines` `{name, cron, instruction}`, or `{name, webhook: true, instruction}`
 - `PATCH|DELETE /api/routines/:id` `{enabled?, name?, cron?, instruction?}`
 - `GET|POST|DELETE /api/push`, `POST /api/push/test`: notifications on this device
+- `GET /api/connections`, `POST|DELETE /api/connections/slack|mail`: Slack and the mailbox
+- `POST /api/apps/:name/login`: starts an app sign-in, which ends at `/oauth/callback`
 - `GET /api/bots/:id/screen`: starts the Bot's screen and returns its live view URL
 - `POST /api/routines/:id/run`, `GET /api/routines/:id/hook`: a webhook routine's address and key
 - `POST /hooks/:id`: starts a webhook routine (its own key, no login)

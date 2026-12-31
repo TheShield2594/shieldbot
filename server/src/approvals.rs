@@ -281,7 +281,7 @@ fn reads_only(s: &[String]) -> bool {
 }
 
 /// Case-insensitive match where `*` stands for anything.
-fn glob(pattern: &str, text: &str) -> bool {
+pub fn glob(pattern: &str, text: &str) -> bool {
     let (p, t) = (pattern.trim().to_lowercase(), text.trim().to_lowercase());
     let parts: Vec<&str> = p.split('*').collect();
     if parts.len() == 1 {

@@ -7,9 +7,12 @@ mod connect;
 mod cron;
 mod db;
 mod login;
+mod mail;
+mod oauth;
 mod push;
 mod runner;
 mod screen;
+mod slack;
 mod vault;
 
 use axum::extract::{Path, Request, State};
@@ -160,6 +163,9 @@ async fn serve(password: String, vault_key: String, apns_key: String) {
         .route("/secrets/run", post(run_secret))
         .route("/apps", get(list_apps).post(set_app))
         .route("/apps/{name}", delete(delete_app))
+        .route("/apps/{name}/login", post(app_login))
+        .route("/connections", get(connections))
+        .route("/connections/{name}", post(set_connection).delete(delete_connection))
         .route("/push", get(push_key).post(push_on).delete(push_off))
         .route("/push/test", post(push_test))
         .route("/skills", get(list_skills))
@@ -175,12 +181,15 @@ async fn serve(password: String, vault_key: String, apns_key: String) {
         .layer(middleware::from_fn_with_state(app.clone(), auth))
         .route("/login", post(log_in))
         .route("/logout", post(log_out))
+        .route("/oauth/callback", get(app_signed_in))
         .route("/hooks/{id}", post(connect::hook).layer(axum::extract::DefaultBodyLimit::max(1 << 20)))
         .route("/healthz", get(|| async { Json(json!({ "ok": true })) }))
         .with_state(app.clone());
 
     app.recover();
     cron::start(app.clone());
+    mail::start(app.clone());
+    slack::start(app.clone());
     if app.screens.is_some() {
         let app = app.clone();
         tokio::spawn(async move {
@@ -718,13 +727,98 @@ async fn set_app(State(app): State<AppState>, Json(v): Json<Value>) -> Res {
             return Err(bad("An app with a token needs an https:// address"));
         }
     }
-    app.db.set_app(&connect::AppConn { name: name.into(), url: url.to_string(), secret });
+    // A sign-in belongs to one address. Never send its token to another.
+    if secret.is_some() || app.db.app(name).is_none_or(|a| a.url != url.as_str()) {
+        oauth::forget(&app, name);
+    }
+    app.db.set_app(&connect::AppConn { name: name.into(), url: url.to_string(), secret, signed_in: false });
     Ok(list_apps(State(app)).await)
 }
 
 async fn delete_app(State(app): State<AppState>, Path(name): Path<String>) -> Json<Value> {
     app.db.delete_app(&name);
+    oauth::forget(&app, &name);
     list_apps(State(app)).await
+}
+
+/// Starts a sign-in. The user's browser goes to the address it returns.
+async fn app_login(State(app): State<AppState>, Path(name): Path<String>, h: HeaderMap) -> Res {
+    let conn = app.db.app(&name).ok_or_else(|| not_found("App"))?;
+    let origin = h.get(header::ORIGIN).and_then(|o| o.to_str().ok()).ok_or_else(|| bad("Sign in from the web app"))?;
+    let url = oauth::begin(&app, &conn, origin).await.map_err(bad)?;
+    Ok(Json(json!({ "url": url })))
+}
+
+async fn app_signed_in(State(app): State<AppState>, axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>) -> Response {
+    let get = |k: &str| q.get(k).map_or("", String::as_str);
+    let (code, text) = match (get("code"), get("state")) {
+        ("", _) | (_, "") => (StatusCode::BAD_REQUEST, "The sign-in was cancelled.".into()),
+        (code, state) => match oauth::finish(&app, code, state).await {
+            Ok(name) => (StatusCode::OK, format!("Signed in to {name}. Your Bots can use it now.")),
+            Err(e) => (StatusCode::BAD_REQUEST, e),
+        },
+    };
+    let html = page("login.html");
+    let head = html.split("<body>").next().unwrap_or("");
+    (code, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], format!("{head}<body><div class=\"login\"><h1>SuperBot</h1><p>{text}</p><a class=\"nb-btn primary\" href=\"/\">Back to SuperBot</a></div></body></html>")).into_response()
+}
+
+// Connections: Slack and the user's mailbox
+
+async fn connections(State(app): State<AppState>) -> Json<Value> {
+    Json(json!({
+        "slack": slack::config(&app), "slackStatus": app.link("slack"),
+        "mail": mail::mailbox(&app), "mailStatus": app.link("mail"),
+    }))
+}
+
+/// A required text field, one line.
+fn field(v: &Value, k: &str) -> Result<String, ApiError> {
+    v[k].as_str().map(str::trim).filter(|s| !s.is_empty() && s.len() <= 200 && !s.contains(['\r', '\n'])).map(String::from).ok_or_else(|| bad(format!("{k} is required")))
+}
+
+async fn set_connection(State(app): State<AppState>, Path(name): Path<String>, Json(v): Json<Value>) -> Res {
+    match name.as_str() {
+        "slack" => set_slack(&app, &v).await?,
+        "mail" => set_mail(&app, &v).await?,
+        _ => return Err(not_found("Connection")),
+    }
+    Ok(connections(State(app)).await)
+}
+
+async fn set_slack(app: &AppState, v: &Value) -> Result<(), ApiError> {
+    let s = slack::Slack { bot: field(v, "bot")?, member: field(v, "member")?, bot_token: field(v, "bot_token")?, app_token: field(v, "app_token")? };
+    need_bot(app, &s.bot)?;
+    if !s.member.starts_with(['U', 'W']) || !s.member.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(bad("The member ID looks like U012AB3CD. In Slack: your profile, the three dots, Copy member ID."));
+    }
+    slack::check(app, &s).await.map_err(bad)?;
+    app.db.set_value("slack", &json!(s).to_string());
+    app.set_link("slack", "Connecting");
+    app.slack_changed.notify_one();
+    Ok(())
+}
+
+async fn set_mail(app: &AppState, v: &Value) -> Result<(), ApiError> {
+    let m = mail::Mailbox { host: field(v, "host")?, user: field(v, "user")?, secret: field(v, "secret")? };
+    let password = app.secret(&m.secret).ok_or_else(|| bad(format!("No Vault secret named {}", m.secret)))?;
+    let mut s = mail::connect(&m, &password).await.map_err(bad)?;
+    let _ = s.logout().await;
+    app.db.set_value("mail", &json!(m).to_string());
+    app.set_link("mail", "Connected");
+    app.mail_changed.notify_one();
+    Ok(())
+}
+
+async fn delete_connection(State(app): State<AppState>, Path(name): Path<String>) -> Json<Value> {
+    if name == "slack" {
+        app.db.delete_value("slack");
+        app.slack_changed.notify_one();
+    } else if name == "mail" {
+        app.db.delete_value("mail");
+        app.db.delete_value("mail_seen");
+    }
+    connections(State(app)).await
 }
 
 // Skills
@@ -755,9 +849,26 @@ async fn list_routines(State(app): State<AppState>, Path(id): Path<String>) -> R
     Ok(Json(json!(app.db.routines(Some(&id)))))
 }
 
-async fn create_routine(State(app): State<AppState>, Path(id): Path<String>, Json(v): Json<Value>) -> Res<(StatusCode, Json<Value>)> {
+async fn create_routine(State(app): State<AppState>, Path(id): Path<String>, caller: Option<Extension<Caller>>, Json(v): Json<Value>) -> Res<(StatusCode, Json<Value>)> {
     need_bot(&app, &id)?;
     let field = |k: &str| v[k].as_str().map(str::trim).filter(|s| !s.is_empty());
+    if let Some(from) = field("mailFrom") {
+        let (Some(name), Some(instruction), subject) = (field("name"), field("instruction"), field("mailSubject").unwrap_or("")) else {
+            return Err(bad("name and instruction are required"));
+        };
+        if mail::mailbox(&app).is_none() {
+            return Err(bad("No mailbox is connected. The user can connect one in Settings, under Connections."));
+        }
+        // It lets the Bot read these emails from now on.
+        if let Some(Extension(Caller(bot))) = caller.filter(|c| c.0.0.approvals != "off") {
+            let about = if subject.is_empty() { String::new() } else { format!("\nSubject contains: {subject}") };
+            let detail = format!("From: {from}{about}\nThen: {instruction}");
+            app.approve(&bot, "New email routine", &detail, "It gets a copy of every email that matches.", None, COMMAND_WAIT).await.map_err(denied)?;
+        }
+        let r = app.db.add_mail_routine(&id, name, instruction, from, subject);
+        app.mail_changed.notify_one();
+        return Ok((StatusCode::CREATED, Json(json!(r))));
+    }
     let webhook = v["webhook"] == json!(true);
     let cron_expr = if webhook { Some("") } else { field("cron") };
     let (Some(name), Some(cron_expr), Some(instruction)) = (field("name"), cron_expr, field("instruction")) else {
@@ -773,8 +884,8 @@ async fn create_routine(State(app): State<AppState>, Path(id): Path<String>, Jso
 async fn update_routine(State(app): State<AppState>, Path(id): Path<String>, Json(v): Json<Value>) -> Res {
     let r = app.db.routine(&id).ok_or_else(|| not_found("Routine"))?;
     let cron_expr = v["cron"].as_str();
-    if r.webhook && cron_expr.is_some() {
-        return Err(bad("A webhook routine has no schedule. Make a new routine instead."));
+    if (r.webhook || r.mail_from.is_some()) && cron_expr.is_some() {
+        return Err(bad("This routine has no schedule. Make a new routine instead."));
     }
     if let Some(c) = cron_expr {
         cron::parse(c).map_err(bad)?;

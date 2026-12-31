@@ -340,6 +340,11 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 .composer-mic[hidden] { display: none; }
 .composer-mic.on { background: #b3363b; color: #fff; }
 
+/* Hands-free talk: covers the composer */
+.voice-bar { position: absolute; left: 80px; right: 80px; bottom: 38px; z-index: 5; max-width: 1240px; margin: 0 auto; display: flex; align-items: center; gap: 12px; background: #1c1c1c; border: 1px solid var(--blue); border-radius: 999px; padding: 7px 8px 7px 20px; }
+.voice-bar[hidden] { display: none; }
+.voice-bar #voice-state { flex: 1; min-width: 0; text-align: left; font-size: 17px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
 /* Phones: the Bot list or the chat, one at a time */
 .back-btn { display: none; position: absolute; left: 12px; }
 @media (max-width: 820px) {
@@ -358,6 +363,7 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
   .question { width: 100%; max-width: 100%; }
   .actions { display: none; }
   .composer { left: 12px; right: 12px; bottom: calc(30px + env(safe-area-inset-bottom)); }
+  .voice-bar { left: 12px; right: 12px; bottom: calc(30px + env(safe-area-inset-bottom)); }
   .model-bar { left: 12px; right: 12px; bottom: calc(90px + env(safe-area-inset-bottom)); }
   .footnote { bottom: calc(7px + env(safe-area-inset-bottom)); }
   .details, .screen { position: fixed; inset: 0; width: 100%; min-width: 0; z-index: 40; border: 0; }
@@ -372,4 +378,5 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 .login h1 { font-size: 24px; font-weight: 600; margin: 16px 0 24px; }
 .login .nb-input { margin-bottom: 14px; }
 .login .nb-error { margin: 0 0 14px; }
-.login .nb-btn { width: 100%; }
+.login p { margin: 0 0 24px; text-align: center; }
+.login .nb-btn { width: 100%; text-align: center; text-decoration: none; }

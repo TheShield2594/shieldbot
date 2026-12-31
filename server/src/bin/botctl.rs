@@ -10,6 +10,8 @@ const HELP: &str = r#"botctl: manage your routines (scheduled tasks).
   botctl routines                                  List your routines
   botctl routine add "<name>" "<cron>" "<what to do>"
   botctl routine webhook "<name>" "<what to do>"   Start it from an outside service instead
+  botctl routine email "<name>" "<from>" "<what to do>" ["<subject has>"]
+                                                   Start it when an email arrives. The user approves it first.
   botctl routine run <id>                          Run it now, as a test
   botctl routine rm <id>                           Delete a routine
   botctl routine pause <id> | resume <id>
@@ -31,7 +33,10 @@ Confirm the schedule with the user in plain words.
 A webhook routine gets the event's data with the message. The user finds its address and key in your
 details panel (click your name), under Routines.
 
-`ask`, `handoff`, `approve`, and `secret run` can take minutes: run them with a long command timeout (10 minutes).
+An email routine gets each new email that matches: sender, date, subject, and text. <from> is an address
+where * matches anything, like "*@school.org". Keep it as narrow as the job allows.
+
+`ask`, `handoff`, `approve`, `routine email`, and `secret run` can take minutes: run them with a long command timeout (10 minutes).
 If the other Bot takes longer, its reply arrives later as a new message."#;
 
 fn api(method: &str, path: &str, body: Option<String>) -> Result<String, String> {
@@ -88,6 +93,11 @@ fn run(args: &[String]) -> Result<String, String> {
             let body = format!("{{\"name\":{},\"webhook\":true,\"instruction\":{}}}", json_str(name), json_str(what));
             api("POST", &format!("/api/bots/{bot}/routines"), Some(body))
                 .map(|_| format!("Added webhook routine \"{name}\". Tell the user: click my name, then the link icon under Routines, for its address and key."))
+        }
+        ["routine", "email", name, from, what, subject @ ..] if subject.len() < 2 => {
+            let subject = subject.first().copied().unwrap_or("");
+            let body = format!("{{\"name\":{},\"mailFrom\":{},\"mailSubject\":{},\"instruction\":{}}}", json_str(name), json_str(from), json_str(subject), json_str(what));
+            api("POST", &format!("/api/bots/{bot}/routines"), Some(body)).map(|_| format!("Added email routine \"{name}\". It checks for new mail every minute."))
         }
         ["routine", "run", id] => api("POST", &format!("/api/routines/{id}/run"), None).map(|_| "Started. It runs after your current task.".into()),
         ["routine", "rm" | "delete", id] => api("DELETE", &format!("/api/routines/{id}"), None).map(|_| "Deleted.".into()),

@@ -18,6 +18,8 @@ pub struct AppConn {
     pub url: String,
     /// Vault secret sent as `Authorization: Bearer`.
     pub secret: Option<String>,
+    /// Signed in through the app's own login page (oauth.rs).
+    pub signed_in: bool,
 }
 
 /// `/mcp/<app>`: forwards a Bot's MCP traffic to the app and adds its token, so the
@@ -27,18 +29,40 @@ pub async fn proxy(State(app): State<Arc<App>>, Path(name): Path<String>, req: R
     let bad = |m: String| ApiError(StatusCode::BAD_GATEWAY, m);
     let (parts, body) = req.into_parts();
     let body = axum::body::to_bytes(body, 10 << 20).await.map_err(|_| bad("Request is too large".into()))?;
-    let mut out = app.http.request(parts.method, &conn.url).body(body);
-    for (k, v) in &parts.headers {
-        let k = k.as_str();
-        if ["accept", "content-type", "last-event-id"].contains(&k) || k.starts_with("mcp-") {
-            out = out.header(k, v);
+    let send = async |token: Option<&str>| {
+        let mut out = app.http.request(parts.method.clone(), &conn.url).body(body.clone());
+        for (k, v) in &parts.headers {
+            let k = k.as_str();
+            if ["accept", "content-type", "last-event-id"].contains(&k) || k.starts_with("mcp-") {
+                out = out.header(k, v);
+            }
+        }
+        if let Some(t) = token {
+            out = out.bearer_auth(t);
+        }
+        out.send().await.map_err(|_| bad(format!("Can't reach {name}")))
+    };
+    let mut token = match &conn.secret {
+        Some(s) => Some(app.secret(s).ok_or_else(|| bad(format!("The Vault can't open {s}")))?),
+        None => crate::oauth::token(&app, &name, None).await.map_err(bad)?,
+    };
+    let signed_in = conn.signed_in;
+    let mut res = send(token.as_deref()).await?;
+    if res.status() == StatusCode::UNAUTHORIZED && conn.secret.is_none() && token.is_some() {
+        token = crate::oauth::token(&app, &name, token.as_deref()).await.map_err(bad)?;
+        if token.is_some() {
+            res = send(token.as_deref()).await?;
         }
     }
-    if let Some(s) = &conn.secret {
-        let token = app.secret(s).ok_or_else(|| bad(format!("The Vault can't open {s}")))?;
-        out = out.bearer_auth(token);
+    // Not passed on as 401: the harness would try to sign in by itself.
+    if res.status() == StatusCode::UNAUTHORIZED {
+        if signed_in && token.is_none() {
+            // It has just ended. Without this, the app's tools would quietly disappear.
+            let (app, text) = (app.clone(), format!("{name} needs you to sign in again. Open Settings, Apps."));
+            tokio::spawn(async move { crate::push::send(&app, "SuperBot", &text, "").await });
+        }
+        return Err(bad(format!("{name} needs a sign-in. Ask the user to open Settings, Apps, and sign in to it (or save a new token).")));
     }
-    let res = out.send().await.map_err(|_| bad(format!("Can't reach {name}")))?;
     let mut reply = Response::builder().status(res.status());
     for (k, v) in res.headers() {
         if k == header::CONTENT_TYPE || k.as_str().starts_with("mcp-") {

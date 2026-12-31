@@ -42,11 +42,13 @@ Don't leave `.env` readable by the user that runs `botd`, or Bots can read the k
 
 ## Apps
 
-Connect a remote MCP server by address, with an optional token from the Vault. Every Bot on every harness gets its tools. Calls go through `botd`, which adds the token, so Bots never see it.
+Connect a remote MCP server by address, with a token from the Vault or a [sign-in](connections.md#app-sign-ins). Every Bot on every harness gets its tools. Calls go through `botd`, which adds the token, so Bots never see it.
 
-Not supported yet: apps that need an OAuth sign-in, and servers started by a command.
+Not supported yet: servers started by a command.
 
 ## Webhook routines
+
+For email, see [connections.md](connections.md#email).
 
 Ask a Bot, for example: "When GitHub calls your webhook, summarize the event." Then click its name and press **Address** next to the routine.
 

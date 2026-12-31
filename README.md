@@ -42,7 +42,7 @@ You message Bots like teammates. They finish work end to end and only ask you wh
 - **Skills**: save how a task is done, and every Bot can do it.
 - **Computer use**: Bots drive a real browser and desktop apps. Watch live or take over.
 
-Works on your phone too, with notifications: [phone.md](docs/phone.md). Planned: Slack and Teams.
+Works on your phone too, with notifications: [phone.md](docs/phone.md). You can also [talk to it, use Slack, and start work from email](docs/connections.md).
 
 ## How it works
 
@@ -111,6 +111,7 @@ Details: [VM specs](docs/background/grok-bot-computer-specs.md) and [running man
 - [Backend](docs/backend.md): how the server works, and how to run and deploy it.
 - [Docker](docs/docker.md): run it in a container.
 - [Approvals, Vault, apps, webhooks, skills](docs/approvals.md): how they work, and their limits.
+- [Connections](docs/connections.md): Slack, email, app sign-ins, and talking.
 - [Phone](docs/phone.md): home screen app, notifications, and TestFlight.
 - [Computer](docs/computer.md): Bot screens.
 

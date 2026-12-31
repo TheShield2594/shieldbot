@@ -45,6 +45,9 @@ pub struct Message {
     /// For "peer" and "reply" messages: the other Bot's id.
     #[serde(rename = "fromBot")]
     pub from_bot: Option<String>,
+    /// Where it came from and the answer goes, if not the web app. See slack.rs.
+    #[serde(skip)]
+    pub via: Option<String>,
     #[serde(rename = "at")]
     pub created_at: i64,
 }
@@ -54,12 +57,16 @@ pub struct Routine {
     pub id: String,
     pub bot_id: String,
     pub name: String,
-    /// Empty for a webhook routine.
+    /// Empty for a webhook or email routine.
     pub cron: String,
     /// Set for a webhook routine. Only the user sees it.
     #[serde(skip)]
     pub hook_key: Option<String>,
     pub webhook: bool,
+    /// Set for an email routine: the sender's address, `*` for anything.
+    pub mail_from: Option<String>,
+    /// Text the subject must contain.
+    pub mail_subject: Option<String>,
     pub instruction: String,
     pub enabled: bool,
     pub last_run_at: Option<i64>,
@@ -115,6 +122,7 @@ fn message_row(r: &Row) -> rusqlite::Result<Message> {
         error: r.get("error")?,
         status: r.get("status")?,
         from_bot: r.get("from_bot")?,
+        via: r.get("via")?,
         created_at: r.get("created_at")?,
     })
 }
@@ -127,6 +135,8 @@ fn routine_row(r: &Row) -> rusqlite::Result<Routine> {
         cron: r.get("cron")?,
         webhook: r.get::<_, Option<String>>("hook_key")?.is_some(),
         hook_key: r.get("hook_key")?,
+        mail_from: r.get("mail_from")?,
+        mail_subject: r.get("mail_subject")?,
         instruction: r.get("instruction")?,
         enabled: r.get("enabled")?,
         last_run_at: r.get("last_run_at")?,
@@ -185,6 +195,9 @@ impl Db {
         let _ = c.execute("ALTER TABLE bots ADD COLUMN effort TEXT", []);
         let _ = c.execute("ALTER TABLE bots ADD COLUMN approvals TEXT NOT NULL DEFAULT 'auto'", []);
         let _ = c.execute("ALTER TABLE routines ADD COLUMN hook_key TEXT", []);
+        let _ = c.execute("ALTER TABLE routines ADD COLUMN mail_from TEXT", []);
+        let _ = c.execute("ALTER TABLE routines ADD COLUMN mail_subject TEXT", []);
+        let _ = c.execute("ALTER TABLE messages ADD COLUMN via TEXT", []);
         Ok(Db(Mutex::new(c)))
     }
 
@@ -294,6 +307,10 @@ impl Db {
         self.c().execute("UPDATE messages SET status = ? WHERE id = ?", params![status, id]).unwrap();
     }
 
+    pub fn set_via(&self, id: i64, via: &str) {
+        self.c().execute("UPDATE messages SET via = ? WHERE id = ?", params![via, id]).unwrap();
+    }
+
     pub fn set_question(&self, id: i64, q: &Value) {
         self.c().execute("UPDATE messages SET question = ? WHERE id = ?", params![q.to_string(), id]).unwrap();
     }
@@ -327,6 +344,12 @@ impl Db {
             )
             .unwrap();
         self.routine(&id).unwrap()
+    }
+
+    pub fn add_mail_routine(&self, bot_id: &str, name: &str, instruction: &str, from: &str, subject: &str) -> Routine {
+        let r = self.add_routine(bot_id, name, "", instruction, None);
+        self.c().execute("UPDATE routines SET mail_from = ?, mail_subject = ? WHERE id = ?", [from, subject, &r.id]).unwrap();
+        self.routine(&r.id).unwrap()
     }
 
     pub fn update_routine(&self, id: &str, name: Option<&str>, cron: Option<&str>, instruction: Option<&str>, enabled: Option<bool>) {
@@ -403,6 +426,10 @@ impl Db {
         self.c().execute("INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)", [key, value]).unwrap();
     }
 
+    pub fn delete_value(&self, key: &str) {
+        self.c().execute("DELETE FROM kv WHERE key = ?", [key]).unwrap();
+    }
+
     // Devices that get notifications
 
     pub fn devices(&self) -> Vec<Device> {
@@ -425,8 +452,8 @@ impl Db {
 
     pub fn apps(&self) -> Vec<AppConn> {
         let c = self.c();
-        let mut s = c.prepare("SELECT name, url, secret FROM apps ORDER BY name").unwrap();
-        s.query_map([], |r| Ok(AppConn { name: r.get(0)?, url: r.get(1)?, secret: r.get(2)? })).unwrap().filter_map(Result::ok).collect()
+        let mut s = c.prepare("SELECT name, url, secret, EXISTS (SELECT 1 FROM kv WHERE key = 'oauth:' || name) FROM apps ORDER BY name").unwrap();
+        s.query_map([], |r| Ok(AppConn { name: r.get(0)?, url: r.get(1)?, secret: r.get(2)?, signed_in: r.get(3)? })).unwrap().filter_map(Result::ok).collect()
     }
 
     pub fn app(&self, name: &str) -> Option<AppConn> {

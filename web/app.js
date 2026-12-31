@@ -245,6 +245,7 @@ async function open(id) {
   if (!id) return;
   activeId = id;
   localStorage.setItem("activeBot", id);
+  voice?.check();
   if (!messages[id]) messages[id] = await api("GET", `/api/bots/${id}/messages`);
   markRead();
   render();
@@ -267,6 +268,7 @@ async function sendText(text, answer) {
   if (!b || !text) return;
   try {
     await api("POST", `/api/bots/${b.id}/messages`, { text, answer });
+    return true;
   } catch (err) {
     alert(err.message);
   }
@@ -383,6 +385,7 @@ function connect() {
       if (e.message.role === "bot") delete drafts[e.message.botId];
       if (e.bot) upsertBot(e.bot);
       if (e.message.botId === activeId) markRead();
+      voice?.heard(e.message);
     } else if (e.type === "messageUpdate") {
       const list = messages[e.message.botId];
       const i = list?.findIndex((m) => m.id === e.message.id) ?? -1;
@@ -397,7 +400,7 @@ function connect() {
     } else if (e.type === "status") {
       const b = bot(e.botId);
       if (b) { b.working = e.working; b.status = e.status; }
-      if (!e.working) delete drafts[e.botId];
+      if (!e.working) { delete drafts[e.botId]; voice?.idle(e.botId); }
     }
     render(true);
   };
@@ -453,7 +456,7 @@ $("messages").addEventListener("click", (e) => {
 $("composer").addEventListener("submit", (e) => {
   e.preventDefault();
   const text = $("input").value.trim();
-  if (!text) return;
+  if (!text) return void voice?.start(); // nothing typed: talk instead
   $("input").value = "";
   sendText(text);
 });
@@ -552,7 +555,7 @@ function renderDetails() {
   if (el.hidden) { el.innerHTML = ""; syncAvatars(); return; }
   const toggle = (on, attrs) => `<button type="button" class="switch ${on ? "on" : ""}" ${attrs}><span></span></button>`;
   const routines = details.routines.length
-    ? details.routines.map((r) => `<div class="d-item"><div class="d-text"><div>${esc(r.name)}</div><div class="d-sub">${r.webhook ? "When its webhook is called" : esc(r.cron)}</div></div>
+    ? details.routines.map((r) => `<div class="d-item"><div class="d-text"><div>${esc(r.name)}</div><div class="d-sub">${r.webhook ? "When its webhook is called" : r.mail_from ? `When mail arrives from ${r.mail_from === "*" ? "anyone" : esc(r.mail_from)}${r.mail_subject ? `, about "${esc(r.mail_subject)}"` : ""}` : esc(r.cron)}</div></div>
         ${r.webhook ? `<button type="button" class="d-mini" data-hook="${r.id}">Address</button>` : ""}
         <button type="button" class="d-mini" data-run="${r.id}" title="Run it now">Run</button>
         ${toggle(r.enabled, `data-routine="${r.id}" title="${r.enabled ? "Pause" : "Resume"}"`)}</div>`).join("")
@@ -647,8 +650,8 @@ $("details").addEventListener("focusout", (e) => {
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && details.open && $("nb").hidden) closeDetails(); });
 
 // Settings window: approval rules, Vault, apps, and skills. Shared by all Bots.
-const settings = { tab: "device", rules: [], vault: { on: false, secrets: [] }, apps: [], skills: [] };
-const S_TABS = { device: "This device", approvals: "Approvals", vault: "Vault", apps: "Apps", skills: "Skills" };
+const settings = { tab: "device", rules: [], vault: { on: false, secrets: [] }, apps: [], skills: [], connections: {} };
+const S_TABS = { device: "This device", approvals: "Approvals", vault: "Vault", apps: "Apps", connections: "Connections", skills: "Skills" };
 
 // Notifications for this browser or phone.
 const worker = "serviceWorker" in navigator ? navigator.serviceWorker.register("sw.js").catch(() => null) : Promise.resolve(null);
@@ -697,8 +700,8 @@ async function openSettings() {
   settings.push = await pushState();
   $("settings").hidden = false;
   try {
-    [settings.rules, settings.vault, settings.apps, settings.skills] =
-      await Promise.all(["rules", "secrets", "apps", "skills"].map((p) => api("GET", `/api/${p}`)));
+    [settings.rules, settings.vault, settings.apps, settings.skills, settings.connections] =
+      await Promise.all(["rules", "secrets", "apps", "skills", "connections"].map((p) => api("GET", `/api/${p}`)));
   } catch (err) { alert(err.message); }
   renderSettings();
 }
@@ -709,7 +712,8 @@ function renderSettings() {
     <button type="button" class="d-mini" data-remove="${esc(path)}" data-name="${esc(title)}">Remove</button></div>`;
   const card = (rows, empty) => `<div class="d-card">${rows.join("") || `<div class="d-item d-empty">${empty}</div>`}</div>`;
   const RULES = { ask: "Ask first", allow: "Always allow", exact: "Always allow, exactly this" };
-  const { rules, vault, apps, skills } = settings;
+  const { rules, vault, apps, skills, connections } = settings;
+  const secretPick = (name, first) => `<select name="${name}" aria-label="${first}" required><option value="">${first}</option>${vault.secrets.map((s) => `<option>${esc(s.name)}</option>`).join("")}</select>`;
   $("s-body").innerHTML = {
     device: () => `<p>${{
       on: "This device gets a notification when a Bot finishes or needs you.",
@@ -732,10 +736,20 @@ function renderSettings() {
       <form class="s-form" data-post="/api/secrets"><input name="name" placeholder="GITHUB_TOKEN" maxlength="60" required /><input name="value" type="password" placeholder="Value" autocomplete="new-password" required />
         <input name="note" placeholder="What it's for" maxlength="200" /><button class="nb-btn primary">Save</button></form>`
       : `<p>The Vault is off. Set <code>VAULT_KEY</code> on the server to a long random value and restart.</p>`,
-    apps: () => `<p>Connect an MCP server, and every Bot can use its tools. If it needs a token, save it in the Vault first. Bots never see it.</p>
-      ${card(apps.map((a) => row(a.name, a.url + (a.secret ? ` · ${a.secret}` : ""), `/api/apps/${a.name}`)), "No apps yet.")}
+    apps: () => `<p>Connect an MCP server, and every Bot can use its tools. If it needs a sign-in, add it, then press Sign in. If it needs a token, save that in the Vault first. Bots never see either.</p>
+      ${card(apps.map((a) => row(a.name, a.url + (a.secret ? ` · ${a.secret}` : a.signed_in ? " · Signed in" : ""), `/api/apps/${a.name}`,
+        a.secret ? "" : `<button type="button" class="d-mini" data-login="${esc(a.name)}">${a.signed_in ? "Sign in again" : "Sign in"}</button>`)), "No apps yet.")}
       <form class="s-form" data-post="/api/apps"><input name="name" placeholder="notion" maxlength="40" required /><input name="url" type="url" placeholder="https://example.com/mcp" required />
         <select name="secret"><option value="">No token</option>${vault.secrets.map((s) => `<option>${esc(s.name)}</option>`).join("")}</select><button class="nb-btn primary">Connect</button></form>`,
+    connections: () => !vault.on ? `<p>These need the Vault. Set <code>VAULT_KEY</code> on the server to a long random value and restart.</p>` : `
+      <p><b>Slack.</b> Message a Bot from Slack. Save the two tokens in the Vault first. Steps: docs/connections.md.</p>
+      ${connections.slack ? card([row(bot(connections.slack.bot)?.name ?? primary()?.name ?? "Bot", connections.slackStatus, "/api/connections/slack")])
+        : `<form class="s-form" data-post="/api/connections/slack"><select name="bot" aria-label="Bot">${bots.map((b) => `<option value="${esc(b.id)}">${esc(b.name)}</option>`).join("")}</select>
+        <input name="member" placeholder="Your member ID (U012AB3CD)" maxlength="30" required />${secretPick("bot_token", "Bot token (xoxb)")}${secretPick("app_token", "App token (xapp)")}<button class="nb-btn primary">Connect</button></form>`}
+      <p><b>Email.</b> Lets a routine start when an email arrives. Save an app password in the Vault first. SuperBot only reads your inbox.</p>
+      ${connections.mail ? card([row(connections.mail.user, connections.mailStatus, "/api/connections/mail")])
+        : `<form class="s-form" data-post="/api/connections/mail"><input name="host" placeholder="imap.gmail.com" maxlength="200" autocapitalize="none" required /><input name="user" placeholder="you@example.com" maxlength="200" autocapitalize="none" required />
+        ${secretPick("secret", "App password")}<button class="nb-btn primary">Connect</button></form>`}`,
     skills: () => `<p>Instructions every Bot can follow. To add one, get a task working once, then tell the Bot: "Save that as a skill."</p>
       ${card(skills.map((s) => row(s.name, s.about, `/api/skills/${encodeURIComponent(s.name)}`, `<button type="button" class="d-mini" data-skill="${esc(s.name)}">View</button>`)), "No skills yet.")}
       <pre class="s-skill" id="s-skill" hidden></pre>`,
@@ -764,6 +778,7 @@ $("settings").addEventListener("click", async (e) => {
     }
     if (t.id === "change-server") { await pushOff().catch(() => {}); return void iphone.postMessage("server"); }
     if (t.id === "push-test" && !(await api("POST", "/api/push/test")).sent) alert("The push service didn't accept it. Turn notifications off and on again.");
+    if (t.dataset.login) return void (location.href = (await api("POST", `/api/apps/${t.dataset.login}/login`)).url);
     if (t.dataset.skill) {
       $("s-skill").textContent = (await api("GET", `/api/skills/${encodeURIComponent(t.dataset.skill)}`)).text;
       $("s-skill").hidden = false;
@@ -797,6 +812,88 @@ if (Speech) {
     speech.start();
   });
 }
+
+// Hands-free: listens, sends, reads the answer aloud, and listens again. Never answers an
+// approval card: those need a tap.
+const voice = Speech && window.speechSynthesis ? (() => {
+  let on = false, botId = null, mic = null, waiting = false, quiet = 0, wake = null;
+  const show = (text) => { $("voice-state").textContent = text; };
+  const readable = (text) => text
+    .replace(/```[\s\S]*?(```|$)/g, " There's code in the chat. ")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1").replace(/https?:\/\/\S+/g, "a link")
+    .replace(/^\s*[-*#>]+\s*/gm, "").replace(/[*_`|]/g, "").trim();
+
+  function listen() {
+    if (!on || mic || waiting || speechSynthesis.speaking || speechSynthesis.pending) return;
+    show("Listening…");
+    let said = "";
+    const m = mic = new Speech();
+    m.lang = navigator.language;
+    m.interimResults = true;
+    m.onresult = (e) => { said = [...e.results].map((r) => r[0].transcript).join(""); show(said); };
+    m.onerror = (e) => {
+      if (e.error === "not-allowed" || e.error === "service-not-allowed") { stop(); alert("Allow the microphone for this site first."); }
+    };
+    m.onend = () => {
+      if (mic !== m) return;
+      mic = null;
+      if (!on) return;
+      said = said.trim();
+      if (!said) return ++quiet >= 6 ? stop() : void setTimeout(listen, 300); // nobody is there
+      quiet = 0;
+      waiting = true;
+      show("Thinking…");
+      sendText(said).then((ok) => { if (!ok) { waiting = false; listen(); } });
+    };
+    m.start();
+  }
+  function speak(text) {
+    // Sentence by sentence: some browsers cut long speech off.
+    for (const part of readable(text).match(/[^.!?\n]+[.!?\n]*/g) ?? []) {
+      if (!part.trim()) continue;
+      const u = new SpeechSynthesisUtterance(part.trim());
+      u.lang = navigator.language;
+      u.onstart = () => show("Speaking. Tap to interrupt.");
+      u.onend = u.onerror = () => setTimeout(next, 100);
+      speechSynthesis.speak(u);
+    }
+  }
+  function next() {
+    if (!on || speechSynthesis.speaking || speechSynthesis.pending) return;
+    if (waiting) show("Thinking…"); else listen();
+  }
+  function hush() { const m = mic; mic = null; m?.abort(); speechSynthesis.cancel(); }
+  function stop() {
+    on = false;
+    hush();
+    wake?.release().catch(() => {});
+    wake = null;
+    $("voice-bar").hidden = true;
+  }
+  $("voice-end").addEventListener("click", stop);
+  $("voice-state").addEventListener("click", () => { speechSynthesis.cancel(); setTimeout(next, 200); });
+  return {
+    start() {
+      if (on || !bot(activeId)) return;
+      [on, botId, waiting, quiet] = [true, activeId, false, 0];
+      speechSynthesis.cancel();
+      speechSynthesis.speak(new SpeechSynthesisUtterance("")); // iPhones only allow speech that starts with a tap
+      navigator.wakeLock?.request("screen").then((w) => { if (on) wake = w; else w.release(); }).catch(() => {});
+      $("voice-bar").hidden = false;
+      setTimeout(listen, 150);
+    },
+    stop,
+    check() { if (on && activeId !== botId) stop(); }, // another chat was opened
+    heard(m) {
+      if (!on || m.botId !== botId || m.role !== "bot") return;
+      const m2 = mic; mic = null; m2?.abort(); // don't listen to ourselves
+      const q = m.question;
+      speak([m.text, q?.approval ? "I need your OK. Please look at the screen." : q ? `${q.title} ${q.options.join(", or ")}?` : ""].join("\n"));
+      setTimeout(next, 200);
+    },
+    idle(id) { if (on && id === botId) { waiting = false; setTimeout(next, 200); } },
+  };
+})() : null;
 
 $("hidden-btn").addEventListener("click", () => { showHidden = !showHidden; renderSidebar(); });
 $("search-btn").addEventListener("click", () => {
