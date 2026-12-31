@@ -69,7 +69,14 @@ impl App {
 
     /// What the web app sees for a Bot.
     pub fn bot_view(&self, b: &Bot) -> Value {
-        let preview = self.db.last_message(&b.id).map(|m| {
+        let last = self.db.last_message(&b.id);
+        // Why the Bot needs the user, if it does.
+        let attention = last.as_ref().and_then(|m| match &m.question {
+            _ if m.error => Some("error"),
+            Some(q) if q["picked"].is_null() => Some("question"),
+            _ => None,
+        });
+        let preview = last.map(|m| {
             let t: String = m.text.chars().filter(|c| !"#*_`>[]".contains(*c)).collect();
             let t = adapters::short(&t);
             if t.is_empty() { m.question.and_then(|q| q["title"].as_str().map(String::from)).unwrap_or_default() } else { t }
@@ -77,6 +84,7 @@ impl App {
         let mut v = json!({
             "id": b.id, "name": b.name, "color": b.color, "shape": b.shape, "harness": b.harness, "model": b.model, "effort": b.effort,
             "primary": b.primary, "hidden": b.hidden, "unread": b.unread, "preview": preview.unwrap_or_default(), "working": false,
+            "attention": attention,
         });
         if let Some(run) = self.state().get(&b.id).and_then(|s| s.run.as_ref()) {
             v["working"] = json!(true);
