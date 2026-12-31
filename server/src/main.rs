@@ -2,18 +2,21 @@
 //! on its harness (Claude Code, Codex, or Pi); serves the web app and its API.
 
 mod adapters;
+mod approvals;
+mod connect;
 mod cron;
 mod db;
 mod runner;
 mod screen;
+mod vault;
 
 use axum::extract::{Path, Request, State};
 use axum::http::{header, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, patch, post};
-use axum::{Json, Router};
+use axum::routing::{any, delete, get, patch, post};
+use axum::{Extension, Json, Router};
 use db::{BotPatch, Db};
 use runner::{App, Config};
 use serde_json::{json, Value};
@@ -55,11 +58,34 @@ fn pick<'a>(a: &[&'a str]) -> &'a str {
     a[random_bytes(1)[0] as usize % a.len()]
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    // `botd health`: for Docker's health check. Needs no curl and no secrets.
+    if std::env::args().nth(1).as_deref() == Some("health") {
+        use std::io::{Read, Write};
+        let mut reply = String::new();
+        let ok = std::net::TcpStream::connect(format!("127.0.0.1:{}", env("PORT", "3000")))
+            .and_then(|mut s| s.write_all(b"GET /healthz HTTP/1.0\r\n\r\n").and_then(|_| s.read_to_string(&mut reply)))
+            .is_ok_and(|_| reply.contains(" 200 "));
+        std::process::exit(if ok { 0 } else { 1 });
+    }
+    // Bots run as this same Linux user. Keep these two from them: out of their
+    // environment, and out of /proc/<pid>/environ and debuggers.
+    let secrets = (env("AUTH_PASSWORD", ""), env("VAULT_KEY", ""));
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::prctl(libc::PR_SET_DUMPABLE, 0);
+    }
+    // Safe: no other threads exist yet.
+    unsafe {
+        std::env::remove_var("AUTH_PASSWORD");
+        std::env::remove_var("VAULT_KEY");
+    }
+    tokio::runtime::Runtime::new().expect("start runtime").block_on(serve(secrets.0, secrets.1));
+}
+
+async fn serve(password: String, vault_key: String) {
     let port: u16 = env("PORT", "3000").parse().expect("PORT must be a number");
     let host = env("HOST", "127.0.0.1");
-    let password = env("AUTH_PASSWORD", "");
     let default_harness = env("DEFAULT_HARNESS", "claude");
     if password.is_empty() && !["127.0.0.1", "localhost", "::1"].contains(&host.as_str()) {
         eprintln!("Refusing to listen on a public address without AUTH_PASSWORD.");
@@ -68,6 +94,9 @@ async fn main() {
     if adapters::get(&default_harness).is_none() {
         eprintln!("DEFAULT_HARNESS must be one of: {}", adapters::NAMES.join(", "));
         std::process::exit(1);
+    }
+    if password.is_empty() {
+        println!("Warning: no AUTH_PASSWORD. Anyone on this machine, Bots included, can answer approval cards.");
     }
     PASSWORD.set(password).unwrap();
     WEB_DIR.set(std::env::var("WEB_DIR").ok().map(PathBuf::from)).unwrap();
@@ -87,10 +116,10 @@ async fn main() {
         // `botctl` ships next to `botd`.
         bin_dir: std::env::current_exe().unwrap().parent().unwrap().to_path_buf(),
         api_url: format!("http://127.0.0.1:{port}"),
-        bot_token: random_bytes(24).iter().map(|x| format!("{x:02x}")).collect(),
+        token_secret: random_bytes(24).iter().map(|x| format!("{x:02x}")).collect(),
         run_timeout: Duration::from_secs(60 * env("RUN_TIMEOUT_MINUTES", "60").parse::<u64>().unwrap_or(60)),
         default_harness,
-    }, screens);
+    }, vault::Vault::new(&vault_key), screens);
 
     // First start: create the primary Bot.
     if app.db.bots().is_empty() {
@@ -110,13 +139,28 @@ async fn main() {
         .route("/bots/{id}/stop", post(stop_bot))
         .route("/bots/{id}/routines", get(list_routines).post(create_routine))
         .route("/routines/{id}", patch(update_routine).delete(delete_routine))
+        .route("/routines/{id}/run", post(run_routine))
+        .route("/routines/{id}/hook", get(routine_hook))
         .route("/bots/{id}/screen", get(screen_info))
+        .route("/guard", post(guard).layer(axum::extract::DefaultBodyLimit::max(50 << 20)))
+        .route("/approve", post(approve))
+        .route("/rules", get(list_rules).post(add_rule))
+        .route("/rules/{id}", delete(delete_rule))
+        .route("/secrets", get(list_secrets).post(set_secret))
+        .route("/secrets/{name}", delete(delete_secret))
+        .route("/secrets/run", post(run_secret))
+        .route("/apps", get(list_apps).post(set_app))
+        .route("/apps/{name}", delete(delete_app))
+        .route("/skills", get(list_skills))
+        .route("/skills/{name}", get(read_skill).delete(delete_skill))
         .route("/ask", post(ask))
         .route("/handoff", post(handoff));
     let router = Router::new()
         .nest("/api", api)
+        .route("/mcp/{name}", any(connect::proxy))
         .fallback(get(web))
         .layer(middleware::from_fn_with_state(app.clone(), auth))
+        .route("/hooks/{id}", post(connect::hook).layer(axum::extract::DefaultBodyLimit::max(1 << 20)))
         .route("/healthz", get(|| async { Json(json!({ "ok": true })) }))
         .with_state(app.clone());
 
@@ -158,7 +202,7 @@ async fn main() {
 
 // Errors
 
-struct ApiError(StatusCode, String);
+pub struct ApiError(pub StatusCode, pub String);
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
@@ -176,13 +220,43 @@ fn not_found(what: &str) -> ApiError {
 
 type Res<T = Json<Value>> = Result<T, ApiError>;
 
-// Auth: browser login with AUTH_PASSWORD (any username), or the Bots' token for `botctl`.
+// Auth: browser login with AUTH_PASSWORD (any username), or a Bot's own token.
 
-async fn auth(State(app): State<AppState>, req: Request, next: Next) -> Response {
+/// Which Bot is calling. Set only for a valid Bot token.
+#[derive(Clone)]
+struct Caller(db::Bot);
+
+/// What a Bot may do. Everything else, like answering its own approval cards or
+/// changing rules, is for the user.
+fn bot_may(app: &App, bot: &db::Bot, method: &str, path: &str) -> bool {
+    let p: Vec<&str> = path.trim_matches('/').split('/').collect();
+    let own = |id: &str| app.db.routine(id).is_some_and(|r| r.bot_id == bot.id);
+    match (method, p.as_slice()) {
+        ("GET", ["api", "bots" | "secrets"]) => true,
+        ("GET" | "POST", ["api", "bots", id, "routines"]) => *id == bot.id,
+        ("PATCH" | "DELETE", ["api", "routines", id]) | ("POST", ["api", "routines", id, "run"]) => own(id),
+        ("POST", ["api", "ask" | "handoff" | "guard" | "approve"] | ["api", "secrets", "run"]) => true,
+        (_, ["mcp", _]) => true,
+        _ => false,
+    }
+}
+
+async fn auth(State(app): State<AppState>, mut req: Request, next: Next) -> Response {
+    let token = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|h| h.strip_prefix("Bearer "));
+    if let Some(token) = token {
+        let bot = token.split_once('.').and_then(|(id, _)| app.db.bot(id));
+        let Some(bot) = bot.filter(|b| same(token.as_bytes(), connect::bot_token(&app.cfg.token_secret, &b.id).as_bytes())) else {
+            return ApiError(StatusCode::UNAUTHORIZED, "Bad token".into()).into_response();
+        };
+        if !bot_may(&app, &bot, req.method().as_str(), req.uri().path()) {
+            return ApiError(StatusCode::FORBIDDEN, "Only the user can do that".into()).into_response();
+        }
+        req.extensions_mut().insert(Caller(bot));
+        return next.run(req).await;
+    }
     let h = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or("");
     let password = PASSWORD.get().unwrap();
     let ok = password.is_empty()
-        || h.strip_prefix("Bearer ").is_some_and(|t| same(t.as_bytes(), app.cfg.bot_token.as_bytes()))
         || h.strip_prefix("Basic ").and_then(base64_decode).is_some_and(|creds| {
             let pass = creds.splitn(2, |b| *b == b':').nth(1).unwrap_or_default();
             same(pass, password.as_bytes())
@@ -195,7 +269,7 @@ async fn auth(State(app): State<AppState>, req: Request, next: Next) -> Response
 }
 
 /// Constant-time comparison.
-fn same(a: &[u8], b: &[u8]) -> bool {
+pub fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
@@ -310,6 +384,12 @@ fn bot_patch(v: &Value) -> Res<BotPatch> {
         Value::String(_) => return Err(bad("Invalid effort")),
         _ => {}
     }
+    if let Some(a) = v["approvals"].as_str() {
+        if !approvals::MODES.contains(&a) {
+            return Err(bad("Approvals must be auto, strict, or off"));
+        }
+        p.approvals = Some(a.into());
+    }
     if let Some(h) = v.get("harness") {
         let h = h.as_str().filter(|h| adapters::get(h).is_some());
         let h = h.ok_or_else(|| bad(format!("Harness must be one of: {}", adapters::NAMES.join(", "))))?;
@@ -383,6 +463,16 @@ async fn send_message(State(app): State<AppState>, Path(id): Path<String>, Json(
     need_bot(&app, &id)?;
     let text = v["text"].as_str().map(str::trim).filter(|t| !t.is_empty()).ok_or_else(|| bad("Text is required"))?;
     let text: String = text.chars().take(100_000).collect();
+    // Answering an approval card: the waiting action runs or doesn't. It isn't a chat message.
+    if let Some(m) = v["answer"]["messageId"].as_i64().and_then(|mid| app.db.message(mid)).filter(|m| m.bot_id == id)
+        && let Some(q) = m.question.as_ref().filter(|q| q["approval"] == json!(true))
+    {
+        let option = v["answer"]["option"].as_u64().filter(|o| (*o as usize) < q["options"].as_array().map_or(0, Vec::len)).ok_or_else(|| bad("Unknown option"))?;
+        if !app.answer_approval(&m, option) {
+            return Err(ApiError(StatusCode::CONFLICT, "This card has expired. Ask the Bot to try again.".into()));
+        }
+        return Ok((StatusCode::ACCEPTED, Json(json!({ "ok": true }))));
+    }
     // Answering a choice card: remember which option was picked.
     if let (Some(mid), Some(opt)) = (v["answer"]["messageId"].as_i64(), v["answer"]["option"].as_u64()) {
         if let Some(mut q) = app.db.message(mid).filter(|m| m.bot_id == id).and_then(|m| m.question) {
@@ -405,8 +495,8 @@ async fn send_message(State(app): State<AppState>, Path(id): Path<String>, Json(
 
 // Bot to Bot: `botctl ask`. Waits for the reply and returns it as plain text.
 
-async fn ask(State(app): State<AppState>, Json(v): Json<Value>) -> Result<String, ApiError> {
-    let from = v["from"].as_str().and_then(|id| app.db.bot(id)).ok_or_else(|| bad("Unknown asking Bot (BOT_ID)"))?;
+async fn ask(State(app): State<AppState>, caller: Option<Extension<Caller>>, Json(v): Json<Value>) -> Result<String, ApiError> {
+    let from = calling(caller)?;
     let to_key = v["to"].as_str().map(str::trim).unwrap_or("");
     let bots = app.db.bots();
     let to = bots
@@ -439,8 +529,8 @@ async fn screen_info(State(app): State<AppState>, Path(id): Path<String>) -> Res
 
 // A Bot hands its screen to the user: `botctl handoff`. Waits for "Done".
 
-async fn handoff(State(app): State<AppState>, Json(v): Json<Value>) -> Result<String, ApiError> {
-    let bot = v["from"].as_str().and_then(|id| app.db.bot(id)).ok_or_else(|| bad("Unknown Bot (BOT_ID)"))?;
+async fn handoff(State(app): State<AppState>, caller: Option<Extension<Caller>>, Json(v): Json<Value>) -> Result<String, ApiError> {
+    let bot = calling(caller)?;
     let text = v["text"].as_str().map(str::trim).filter(|t| !t.is_empty()).ok_or_else(|| bad("Say what you need"))?;
     let text: String = text.chars().take(300).collect();
     let wait = Duration::from_secs(9 * 60); // under the 10 minute max most harnesses allow a command
@@ -448,6 +538,147 @@ async fn handoff(State(app): State<AppState>, Json(v): Json<Value>) -> Result<St
         Some(answer) => format!("The user answered: {answer}"),
         None => "The user hasn't answered yet. Stop here and tell them in one line what you need. You'll get their answer as a new message.".into(),
     })
+}
+
+fn calling(caller: Option<Extension<Caller>>) -> Result<db::Bot, ApiError> {
+    caller.map(|c| c.0.0).ok_or_else(|| bad("Only a Bot can call this"))
+}
+
+// Approvals
+
+fn denied(why: &str) -> ApiError {
+    ApiError(StatusCode::FORBIDDEN, why.into())
+}
+
+/// `botctl guard`: a harness asks before each tool call. 200 = run it.
+async fn guard(State(app): State<AppState>, caller: Option<Extension<Caller>>, Json(v): Json<Value>) -> Result<&'static str, ApiError> {
+    let bot = calling(caller)?;
+    let tool = v["tool_name"].as_str().filter(|t| !t.is_empty()).ok_or_else(|| bad("tool_name is required"))?;
+    let wait = Duration::from_secs(30 * 60); // under GUARD_TIMEOUT
+    app.check(&bot, tool, &v["tool_input"], wait).await.map_err(denied)?;
+    Ok("ok")
+}
+
+/// `botctl approve`: a Bot asks about something the guard can't see, like a click.
+async fn approve(State(app): State<AppState>, caller: Option<Extension<Caller>>, Json(v): Json<Value>) -> Result<&'static str, ApiError> {
+    let bot = calling(caller)?;
+    let text = v["text"].as_str().map(str::trim).filter(|t| !t.is_empty()).ok_or_else(|| bad("Say what will happen"))?;
+    if bot.approvals != "off" {
+        app.approve(&bot, "Bot's request", text, "", None, COMMAND_WAIT).await.map_err(denied)?;
+    }
+    Ok("Approved.")
+}
+
+/// Under the 10 minute max most harnesses allow a command.
+const COMMAND_WAIT: Duration = Duration::from_secs(9 * 60);
+
+async fn list_rules(State(app): State<AppState>) -> Json<Value> {
+    Json(json!(app.db.rules()))
+}
+
+async fn add_rule(State(app): State<AppState>, Json(v): Json<Value>) -> Res {
+    let kind = v["kind"].as_str().filter(|k| ["ask", "allow"].contains(k)).ok_or_else(|| bad("Kind must be ask or allow"))?;
+    let pattern = v["pattern"].as_str().map(str::trim).filter(|p| !p.is_empty() && p.len() <= 1000).ok_or_else(|| bad("Pattern is required"))?;
+    app.db.add_rule(kind, pattern);
+    Ok(Json(json!(app.db.rules())))
+}
+
+async fn delete_rule(State(app): State<AppState>, Path(id): Path<String>) -> Json<Value> {
+    app.db.delete_rule(&id);
+    Json(json!(app.db.rules()))
+}
+
+// Vault. Values go in; they never come out through the API.
+
+async fn list_secrets(State(app): State<AppState>) -> Json<Value> {
+    let list: Vec<Value> = app.db.secrets().into_iter().map(|(name, note)| json!({ "name": name, "note": note })).collect();
+    Json(json!({ "on": app.vault.is_some(), "secrets": list }))
+}
+
+async fn set_secret(State(app): State<AppState>, Json(v): Json<Value>) -> Res {
+    let vault = app.vault.as_ref().ok_or_else(|| bad("The Vault is off. Set VAULT_KEY and restart."))?;
+    let name = v["name"].as_str().map(str::trim).filter(|n| vault::valid_name(n)).ok_or_else(|| bad("Use a name like GITHUB_TOKEN"))?;
+    // Shorter values can't be hidden from output without garbling it.
+    let value = v["value"].as_str().map(str::trim).filter(|s| s.len() >= 6).ok_or_else(|| bad("The value needs at least 6 characters"))?;
+    let note: String = v["note"].as_str().unwrap_or("").trim().replace('\n', " ").chars().take(200).collect();
+    app.db.set_secret(name, &note, &vault.seal(name, value));
+    Ok(list_secrets(State(app)).await)
+}
+
+async fn delete_secret(State(app): State<AppState>, Path(name): Path<String>) -> Json<Value> {
+    app.db.delete_secret(&name);
+    list_secrets(State(app)).await
+}
+
+/// `botctl secret run`: the server runs the command, so the Bot never holds the value.
+async fn run_secret(State(app): State<AppState>, caller: Option<Extension<Caller>>, Json(v): Json<Value>) -> Result<String, ApiError> {
+    let bot = calling(caller)?;
+    let strings = |k: &str| v[k].as_array().into_iter().flatten().filter_map(|s| s.as_str().map(String::from)).collect::<Vec<_>>();
+    let (names, cmd) = (strings("names"), strings("cmd"));
+    if names.is_empty() || cmd.is_empty() {
+        return Err(bad("names and cmd are required"));
+    }
+    let mut secrets = Vec::new();
+    for n in &names {
+        secrets.push((n.clone(), app.secret(n).ok_or_else(|| bad(format!("No secret named {n}. Run `botctl secrets` to list them.")))?));
+    }
+    let (tool, shown) = (format!("Use {}", names.join(", ")), cmd.join(" "));
+    let rule = format!("{tool}: {}", json!(cmd)); // the exact words, not just how they look joined
+    let known = app.db.rules().iter().any(|r| r.kind == "exact" && r.pattern == rule);
+    if bot.approvals != "off" && !known {
+        app.approve(&bot, &tool, &shown, "It uses a saved secret.", Some(("exact", rule)), COMMAND_WAIT).await.map_err(denied)?;
+    }
+    let cwd = v["cwd"].as_str().map(PathBuf::from).filter(|p| p.is_dir()).unwrap_or(app.cfg.workspace.clone());
+    Ok(vault::run(&cmd, &cwd, app.bot_env(&bot.id).await, &secrets, COMMAND_WAIT).await)
+}
+
+// Apps: remote MCP servers every Bot can use
+
+async fn list_apps(State(app): State<AppState>) -> Json<Value> {
+    Json(json!(app.db.apps()))
+}
+
+async fn set_app(State(app): State<AppState>, Json(v): Json<Value>) -> Res {
+    let ok_name = |n: &&str| !n.is_empty() && n.len() <= 40 && n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+    let name = v["name"].as_str().filter(ok_name).ok_or_else(|| bad("Use a short name in lowercase letters and digits, like notion"))?;
+    let url = v["url"].as_str().map(str::trim).unwrap_or("");
+    let url = reqwest::Url::parse(url).ok().filter(|u| ["http", "https"].contains(&u.scheme())).ok_or_else(|| bad("The address must start with https://"))?;
+    let secret = v["secret"].as_str().filter(|s| !s.is_empty()).map(String::from);
+    if let Some(s) = &secret {
+        app.secret(s).ok_or_else(|| bad(format!("No Vault secret named {s}")))?;
+        let local = url.host_str().is_some_and(|h| ["localhost", "127.0.0.1"].contains(&h));
+        if url.scheme() != "https" && !local {
+            return Err(bad("An app with a token needs an https:// address"));
+        }
+    }
+    app.db.set_app(&connect::AppConn { name: name.into(), url: url.to_string(), secret });
+    Ok(list_apps(State(app)).await)
+}
+
+async fn delete_app(State(app): State<AppState>, Path(name): Path<String>) -> Json<Value> {
+    app.db.delete_app(&name);
+    list_apps(State(app)).await
+}
+
+// Skills
+
+async fn list_skills(State(app): State<AppState>) -> Json<Value> {
+    Json(app.skills().into_iter().map(|(name, about)| json!({ "name": name, "about": about })).collect())
+}
+
+/// A skill's folder. Only names from the real list, so a path can't escape.
+fn skill_dir(app: &App, name: &str) -> Result<PathBuf, ApiError> {
+    app.skills().iter().find(|(n, _)| n == name).map(|(n, _)| app.skills_dir().join(n)).ok_or_else(|| not_found("Skill"))
+}
+
+async fn read_skill(State(app): State<AppState>, Path(name): Path<String>) -> Res {
+    let text = std::fs::read_to_string(skill_dir(&app, &name)?.join("SKILL.md")).unwrap_or_default();
+    Ok(Json(json!({ "name": name, "text": text })))
+}
+
+async fn delete_skill(State(app): State<AppState>, Path(name): Path<String>) -> Res {
+    std::fs::remove_dir_all(skill_dir(&app, &name)?).map_err(|e| bad(e.to_string()))?;
+    Ok(list_skills(State(app)).await)
 }
 
 // Routines
@@ -460,21 +691,41 @@ async fn list_routines(State(app): State<AppState>, Path(id): Path<String>) -> R
 async fn create_routine(State(app): State<AppState>, Path(id): Path<String>, Json(v): Json<Value>) -> Res<(StatusCode, Json<Value>)> {
     need_bot(&app, &id)?;
     let field = |k: &str| v[k].as_str().map(str::trim).filter(|s| !s.is_empty());
-    let (Some(name), Some(cron_expr), Some(instruction)) = (field("name"), field("cron"), field("instruction")) else {
+    let webhook = v["webhook"] == json!(true);
+    let cron_expr = if webhook { Some("") } else { field("cron") };
+    let (Some(name), Some(cron_expr), Some(instruction)) = (field("name"), cron_expr, field("instruction")) else {
         return Err(bad("name, cron, and instruction are required"));
     };
-    cron::parse(cron_expr).map_err(bad)?;
-    Ok((StatusCode::CREATED, Json(json!(app.db.add_routine(&id, name, cron_expr, instruction)))))
+    if !webhook {
+        cron::parse(cron_expr).map_err(bad)?;
+    }
+    let key: Option<String> = webhook.then(|| random_bytes(24).iter().map(|b| format!("{b:02x}")).collect());
+    Ok((StatusCode::CREATED, Json(json!(app.db.add_routine(&id, name, cron_expr, instruction, key.as_deref())))))
 }
 
 async fn update_routine(State(app): State<AppState>, Path(id): Path<String>, Json(v): Json<Value>) -> Res {
-    app.db.routine(&id).ok_or_else(|| not_found("Routine"))?;
+    let r = app.db.routine(&id).ok_or_else(|| not_found("Routine"))?;
     let cron_expr = v["cron"].as_str();
+    if r.webhook && cron_expr.is_some() {
+        return Err(bad("A webhook routine has no schedule. Make a new routine instead."));
+    }
     if let Some(c) = cron_expr {
         cron::parse(c).map_err(bad)?;
     }
     app.db.update_routine(&id, v["name"].as_str(), cron_expr, v["instruction"].as_str(), v["enabled"].as_bool());
     Ok(Json(json!(app.db.routine(&id))))
+}
+
+async fn run_routine(State(app): State<AppState>, Path(id): Path<String>) -> Res {
+    app.fire(&app.db.routine(&id).ok_or_else(|| not_found("Routine"))?, None);
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// The address and key to give the outside service. User only.
+async fn routine_hook(State(app): State<AppState>, Path(id): Path<String>) -> Res {
+    let r = app.db.routine(&id).ok_or_else(|| not_found("Routine"))?;
+    let key = r.hook_key.ok_or_else(|| not_found("Webhook"))?;
+    Ok(Json(json!({ "path": format!("/hooks/{id}"), "key": key })))
 }
 
 async fn delete_routine(State(app): State<AppState>, Path(id): Path<String>) -> Res {

@@ -1,8 +1,8 @@
 //! Claude Code CLI: `claude -p --output-format stream-json`.
 //! Resumes with `--resume <session id>`. The system prompt is applied fresh every run.
 
-use super::{describe, new_uuid, str_of, Adapter, AgentEvent, ModelOption, RunInput};
-use serde_json::Value;
+use super::{describe, new_uuid, str_of, GUARD_TIMEOUT, Adapter, AgentEvent, ModelOption, RunInput};
+use serde_json::{json, Value};
 
 #[derive(Default)]
 pub struct Claude {
@@ -29,6 +29,20 @@ impl Adapter for Claude {
         }
         if let Some(e) = &input.effort {
             a.extend(["--effort".into(), e.clone()]);
+        }
+        if let Some(botctl) = &input.guard {
+            // Hooks run even with permission prompts off. `onFailure` keeps a broken check from letting a call through.
+            let hook = json!({ "type": "command", "command": botctl, "args": ["guard"], "timeout": GUARD_TIMEOUT, "onFailure": "block" });
+            let settings = json!({ "disableAllHooks": false, "hooks": { "PreToolUse": [{ "matcher": "*", "hooks": [hook] }] } });
+            a.extend(["--settings".into(), settings.to_string()]);
+        }
+        if !input.apps.is_empty() {
+            let servers: serde_json::Map<String, Value> = input
+                .apps
+                .iter()
+                .map(|(name, url)| (name.clone(), json!({ "type": "http", "url": url, "headers": { "Authorization": "Bearer ${BOT_TOKEN}" } })))
+                .collect();
+            a.extend(["--mcp-config".into(), json!({ "mcpServers": servers }).to_string()]);
         }
         a.extend(["--".into(), input.prompt.clone()]);
         a

@@ -26,7 +26,7 @@ Each adapter is one file in `server/src/adapters/`. It builds the command line a
 - **Codex**: `codex exec --json`, then `codex exec resume <id>`. Instructions via `-c developer_instructions=...`. Codex only reads them when a session starts, so later memory edits reach it through the memory file.
 - **Pi**: `pi --mode json --session-dir <bot dir> --session-id <id>`. System prompt via `--append-system-prompt`.
 
-All three run with permission prompts off (`--dangerously-skip-permissions` and equivalents). The server is the computer, so treat it that way. Approvals are not built yet.
+All three run with their own permission prompts off (`--dangerously-skip-permissions` and equivalents). SuperBot checks each tool call instead: see [Approvals](approvals.md).
 
 Add a harness: write one adapter file and add it to `get()` and `NAMES` in `adapters/mod.rs`.
 
@@ -56,22 +56,29 @@ Settings are in [.env.example](../.env.example). Keep `botctl` next to `botd`: t
 
 ## API
 
-All JSON. Browser auth: HTTP Basic with `AUTH_PASSWORD`.
+All JSON. Browser auth: HTTP Basic with `AUTH_PASSWORD`. Each Bot has its own token, which only allows what `botctl` needs.
 
 - `GET /api/state`: user name, installed harnesses, all Bots
 - `GET /api/events`: SSE stream (`message`, `draft`, `status`, `bot`, `botDeleted`, `resync`)
 - `POST /api/bots` `{name, harness?, model?, color?, shape?}`
-- `PATCH /api/bots/:id` `{name?, hidden?, harness?, model?, effort?}`, `DELETE /api/bots/:id`
+- `PATCH /api/bots/:id` `{name?, hidden?, harness?, model?, effort?, approvals?}`, `DELETE /api/bots/:id`
 - `GET /api/harnesses/:name/models`: models and reasoning efforts the harness offers (Claude Code: aliases; Codex: `codex debug models`; Pi: `pi --list-models`)
 - `GET|POST /api/bots/:id/messages` `{text, answer?: {messageId, option}}`
 - `POST /api/bots/:id/read`, `POST /api/bots/:id/stop`
-- `GET|POST /api/bots/:id/routines` `{name, cron, instruction}`
+- `GET|POST /api/bots/:id/routines` `{name, cron, instruction}`, or `{name, webhook: true, instruction}`
 - `PATCH|DELETE /api/routines/:id` `{enabled?, name?, cron?, instruction?}`
 - `GET /api/bots/:id/screen`: starts the Bot's screen and returns its live view URL
-- `POST /api/handoff` `{from, text}`: `botctl handoff`; waits for the user's answer
+- `POST /api/routines/:id/run`, `GET /api/routines/:id/hook`: a webhook routine's address and key
+- `POST /hooks/:id`: starts a webhook routine (its own key, no login)
+- `GET|POST /api/rules` `{kind: ask|allow, pattern}`, `DELETE /api/rules/:id`
+- `GET|POST /api/secrets` `{name, value, note?}`, `DELETE /api/secrets/:name`. Values never come back out.
+- `GET|POST /api/apps` `{name, url, secret?}`, `DELETE /api/apps/:name`
+- `GET /api/skills`, `GET|DELETE /api/skills/:name`
+- Bots only: `POST /api/guard`, `/api/approve`, `/api/ask`, `/api/handoff`, `/api/secrets/run`, and `/mcp/:app`
+- `POST /api/handoff` `{text}`: `botctl handoff`; waits for the user's answer
 
 ## Not built yet
 
-Approvals before risky actions, Vault for secrets, per-Bot resource limits, Slack.
+Slack and Teams, team accounts, OAuth sign-in for apps, per-Bot resource limits.
 
 Computer use (each Bot's screen, browser, and live view) is in [computer.md](computer.md).

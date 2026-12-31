@@ -5,7 +5,7 @@ Runs SuperBot with Claude Code, Codex, and Pi in one container. Chat, memory, ro
 ## Start
 
 ```sh
-cp .env.example .env           # set AUTH_PASSWORD, USER_NAME, and TZ
+cp .env.example .env           # set AUTH_PASSWORD, VAULT_KEY, USER_NAME, and TZ
 docker compose up -d --build
 ```
 
@@ -36,6 +36,6 @@ Three volumes survive restarts and rebuilds. `docker compose down -v` deletes th
 ## Good to know
 
 - **Remote access:** the port is open only on the host itself. Put an HTTPS proxy (e.g. Caddy) on the host in front of it. Don't buffer `/api/events`.
-- **Permissions:** Bots run without permission prompts, as a normal user. They can reach the internet and everything in the three volumes, but not the host's files. Don't mount the Docker socket or your home folder.
+- **Permissions:** Bots run as a normal user and ask before risky actions ([limits](approvals.md#limits)). They can reach the internet and everything in the three volumes, but not the host's files. Don't mount the Docker socket or your home folder.
 - **More tools:** Bots can't install system packages. Add them to the `apt-get` line in the `Dockerfile` and rebuild.
 - **Update agents:** change the versions in the `Dockerfile` and run `docker compose up -d --build`.

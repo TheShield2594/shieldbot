@@ -27,6 +27,8 @@ RUN npm install -g --no-fund --no-audit \
 RUN useradd --create-home --shell /bin/bash bot && install -d -o bot -g bot /data /workspace
 # Keep botctl next to botd.
 COPY --from=build /out/ /usr/local/bin/
+# Run-only for the bot user: Linux then hides these processes' environment (AUTH_PASSWORD, VAULT_KEY) from it.
+RUN chmod 711 /usr/local/bin/botd /usr/bin/tini
 USER bot
 WORKDIR /workspace
 # CLI versions come from the image, so Claude Code must not update itself.
@@ -34,5 +36,6 @@ ENV HOST=0.0.0.0 PORT=3000 DATA_DIR=/data WORKSPACE_DIR=/workspace DISABLE_AUTOU
 # /home/bot holds the harness logins and sessions.
 VOLUME ["/data", "/workspace", "/home/bot"]
 EXPOSE 3000
-HEALTHCHECK --start-period=10s CMD curl -fsS "http://127.0.0.1:$PORT/healthz" || exit 1
-ENTRYPOINT ["tini", "--", "botd"]
+HEALTHCHECK --start-period=10s CMD ["botd", "health"]
+# Through sh, so tini is started by the bot user. Started by Docker directly, its environment stays readable.
+ENTRYPOINT ["sh", "-c", "exec tini -- botd"]

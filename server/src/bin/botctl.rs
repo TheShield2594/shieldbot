@@ -9,11 +9,17 @@ const HELP: &str = r#"botctl: manage your routines (scheduled tasks).
 
   botctl routines                                  List your routines
   botctl routine add "<name>" "<cron>" "<what to do>"
+  botctl routine webhook "<name>" "<what to do>"   Start it from an outside service instead
+  botctl routine run <id>                          Run it now, as a test
   botctl routine rm <id>                           Delete a routine
   botctl routine pause <id> | resume <id>
   botctl bots                                      List all Bots
   botctl ask "<Bot name or id>" "<message>"        Ask another Bot; prints its reply
   botctl handoff "<what you need>"                 Ask the user to take over your screen; waits for "Done"
+
+  botctl approve "<exactly what will happen>"      Ask the user's OK for something SuperBot can't check
+  botctl secrets                                   List saved secrets (names only)
+  botctl secret run NAME[,NAME2] -- <command>      Run a command with secrets in its environment
 
 Cron has 5 fields in the server's local time: minute hour day month weekday.
   "30 7 * * *"    every day at 07:30
@@ -22,7 +28,10 @@ Cron has 5 fields in the server's local time: minute hour day month weekday.
 When a routine fires, you get "<what to do>" as a message and your reply goes to the user's chat.
 Confirm the schedule with the user in plain words.
 
-`ask` and `handoff` can take minutes: run them with a long command timeout (10 minutes).
+A webhook routine gets the event's data with the message. The user finds its address and key in your
+details panel (click your name), under Routines.
+
+`ask`, `handoff`, `approve`, and `secret run` can take minutes: run them with a long command timeout (10 minutes).
 If the other Bot takes longer, its reply arrives later as a new message."#;
 
 fn api(method: &str, path: &str, body: Option<String>) -> Result<String, String> {
@@ -75,6 +84,12 @@ fn run(args: &[String]) -> Result<String, String> {
             let body = format!("{{\"name\":{},\"cron\":{},\"instruction\":{}}}", json_str(name), json_str(cron), json_str(what));
             api("POST", &format!("/api/bots/{bot}/routines"), Some(body)).map(|_| format!("Added routine \"{name}\" ({cron})."))
         }
+        ["routine", "webhook", name, what] => {
+            let body = format!("{{\"name\":{},\"webhook\":true,\"instruction\":{}}}", json_str(name), json_str(what));
+            api("POST", &format!("/api/bots/{bot}/routines"), Some(body))
+                .map(|_| format!("Added webhook routine \"{name}\". Tell the user: click my name, then the link icon under Routines, for its address and key."))
+        }
+        ["routine", "run", id] => api("POST", &format!("/api/routines/{id}/run"), None).map(|_| "Started. It runs after your current task.".into()),
         ["routine", "rm" | "delete", id] => api("DELETE", &format!("/api/routines/{id}"), None).map(|_| "Deleted.".into()),
         ["routine", cmd @ ("pause" | "resume"), id] => {
             let body = format!("{{\"enabled\":{}}}", *cmd == "resume");
@@ -89,17 +104,35 @@ fn run(args: &[String]) -> Result<String, String> {
             let body = format!("{{\"from\":{},\"text\":{}}}", json_str(&bot), json_str(text));
             api("POST", "/api/handoff", Some(body))
         }
-        _ => Ok(HELP.into()),
+        // Called by the harness before each tool call, with the call as JSON on stdin.
+        ["guard"] => {
+            let mut call = String::new();
+            std::io::stdin().read_to_string(&mut call).map_err(|e| e.to_string())?;
+            api("POST", "/api/guard", Some(call)).map(|_| String::new())
+        }
+        ["approve", what] => api("POST", "/api/approve", Some(format!("{{\"text\":{}}}", json_str(what)))),
+        ["secrets"] | ["secret", "list"] => api("GET", "/api/secrets", None),
+        ["secret", "run", names, "--", cmd @ ..] if !cmd.is_empty() => {
+            let list = |items: Vec<&str>| items.into_iter().map(json_str).collect::<Vec<_>>().join(",");
+            let cwd = std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default();
+            let body = format!("{{\"names\":[{}],\"cmd\":[{}],\"cwd\":{}}}", list(names.split(',').collect()), list(cmd.to_vec()), json_str(&cwd));
+            api("POST", "/api/secrets/run", Some(body))
+        }
+        [] | ["help" | "--help" | "-h"] => Ok(HELP.into()),
+        _ => Err("Unknown command. Run `botctl help`.".into()),
     }
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match run(&args) {
+        Ok(out) if out.is_empty() => {}
         Ok(out) => println!("{out}"),
         Err(e) => {
-            eprintln!("Error: {e}");
-            std::process::exit(1);
+            // Exit code 2 is how harnesses are told to block a tool call.
+            let guard = args.first().is_some_and(|a| a == "guard");
+            eprintln!("{}{}", if guard { "" } else { "Error: " }, if guard { e.trim_end_matches(" (HTTP 403)") } else { &e });
+            std::process::exit(if guard { 2 } else { 1 });
         }
     }
 }

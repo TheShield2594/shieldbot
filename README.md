@@ -35,9 +35,14 @@ You message Bots like teammates. They finish work end to end and only ask you wh
 - **Routines**: run a Bot on a schedule. Bots create their own cron jobs.
 - **Bot to Bot**: Bots ask each other for help and pass work along.
 - **Any agent**: Claude Code, Codex, or Pi, through one small adapter each.
-- **Approvals** *(soon)*: Bots pause and ask before risky actions.
+- **Approvals**: Bots pause and ask before risky actions. You set the rules.
+- **Vault**: Bots use your passwords and keys without seeing them.
+- **Apps**: connect any remote MCP server once, for every Bot.
+- **Webhooks**: GitHub or any other service can start a routine.
+- **Skills**: save how a task is done, and every Bot can do it.
+- **Computer use**: Bots drive a real browser and desktop apps. Watch live or take over.
 
-Also planned: computer use (Bots drive the browser and GUI apps), skills, and Slack.
+Works on your phone too. Planned: Slack and team accounts.
 
 ## How it works
 
@@ -105,10 +110,12 @@ Details: [VM specs](docs/background/grok-bot-computer-specs.md) and [running man
 - [Architecture](docs/architecture.md): the plan and open decisions.
 - [Backend](docs/backend.md): how the server works, and how to run and deploy it.
 - [Docker](docs/docker.md): run it in a container.
+- [Approvals, Vault, apps, webhooks, skills](docs/approvals.md): how they work, and their limits.
+- [Computer](docs/computer.md): Bot screens.
 
 ## Status
 
-Early. Chat with Bots on Claude Code, Codex, or Pi works, with memory, routines, and Bot to Bot. Approvals and computer use are next.
+Early. Chat with Bots on Claude Code, Codex, or Pi works, with memory, routines, Bot to Bot, computer use, and approvals. Slack and team accounts are next.
 
 ## License
 

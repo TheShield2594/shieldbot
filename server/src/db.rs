@@ -3,6 +3,8 @@
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::Serialize;
+use crate::approvals::Rule;
+use crate::connect::AppConn;
 use serde_json::Value;
 use std::sync::Mutex;
 
@@ -20,6 +22,8 @@ pub struct Bot {
     pub primary: bool,
     pub hidden: bool,
     pub unread: bool,
+    /// "auto", "strict", or "off". See approvals.rs.
+    pub approvals: String,
     pub created_at: i64,
 }
 
@@ -49,7 +53,12 @@ pub struct Routine {
     pub id: String,
     pub bot_id: String,
     pub name: String,
+    /// Empty for a webhook routine.
     pub cron: String,
+    /// Set for a webhook routine. Only the user sees it.
+    #[serde(skip)]
+    pub hook_key: Option<String>,
+    pub webhook: bool,
     pub instruction: String,
     pub enabled: bool,
     pub last_run_at: Option<i64>,
@@ -67,6 +76,7 @@ pub struct BotPatch {
     pub session_id: Option<Option<String>>,
     pub hidden: Option<bool>,
     pub unread: Option<bool>,
+    pub approvals: Option<String>,
 }
 
 pub struct Db(Mutex<Connection>);
@@ -88,6 +98,7 @@ fn bot_row(r: &Row) -> rusqlite::Result<Bot> {
         primary: r.get("primary_bot")?,
         hidden: r.get("hidden")?,
         unread: r.get("unread")?,
+        approvals: r.get("approvals")?,
         created_at: r.get("created_at")?,
     })
 }
@@ -113,6 +124,8 @@ fn routine_row(r: &Row) -> rusqlite::Result<Routine> {
         bot_id: r.get("bot_id")?,
         name: r.get("name")?,
         cron: r.get("cron")?,
+        webhook: r.get::<_, Option<String>>("hook_key")?.is_some(),
+        hook_key: r.get("hook_key")?,
         instruction: r.get("instruction")?,
         enabled: r.get("enabled")?,
         last_run_at: r.get("last_run_at")?,
@@ -159,11 +172,16 @@ impl Db {
               enabled INTEGER NOT NULL DEFAULT 1,
               last_run_at INTEGER,
               created_at INTEGER NOT NULL
-            );",
+            );
+            CREATE TABLE IF NOT EXISTS rules (id TEXT PRIMARY KEY, kind TEXT NOT NULL, pattern TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS secrets (name TEXT PRIMARY KEY, note TEXT NOT NULL, data BLOB NOT NULL);
+            CREATE TABLE IF NOT EXISTS apps (name TEXT PRIMARY KEY, url TEXT NOT NULL, secret TEXT);",
         )?;
         // Added after the first release; fails harmlessly if it already exists.
         let _ = c.execute("ALTER TABLE messages ADD COLUMN from_bot TEXT", []);
         let _ = c.execute("ALTER TABLE bots ADD COLUMN effort TEXT", []);
+        let _ = c.execute("ALTER TABLE bots ADD COLUMN approvals TEXT NOT NULL DEFAULT 'auto'", []);
+        let _ = c.execute("ALTER TABLE routines ADD COLUMN hook_key TEXT", []);
         Ok(Db(Mutex::new(c)))
     }
 
@@ -208,6 +226,7 @@ impl Db {
         if let Some(v) = p.session_id { set("session_id", &v) }
         if let Some(v) = p.hidden { set("hidden", &v) }
         if let Some(v) = p.unread { set("unread", &v) }
+        if let Some(v) = p.approvals { set("approvals", &v) }
     }
 
     pub fn delete_bot(&self, id: &str) {
@@ -296,12 +315,12 @@ impl Db {
         self.c().query_row("SELECT * FROM routines WHERE id = ?", [id], routine_row).optional().ok().flatten()
     }
 
-    pub fn add_routine(&self, bot_id: &str, name: &str, cron: &str, instruction: &str) -> Routine {
+    pub fn add_routine(&self, bot_id: &str, name: &str, cron: &str, instruction: &str, hook_key: Option<&str>) -> Routine {
         let id = crate::short_id();
         self.c()
             .execute(
-                "INSERT INTO routines (id, bot_id, name, cron, instruction, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                params![id, bot_id, name, cron, instruction, now()],
+                "INSERT INTO routines (id, bot_id, name, cron, instruction, hook_key, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                params![id, bot_id, name, cron, instruction, hook_key, now()],
             )
             .unwrap();
         self.routine(&id).unwrap()
@@ -324,5 +343,70 @@ impl Db {
 
     pub fn delete_routine(&self, id: &str) {
         self.c().execute("DELETE FROM routines WHERE id = ?", [id]).unwrap();
+    }
+
+    /// Approval cards nobody answered before a restart.
+    pub fn open_approvals(&self) -> Vec<Message> {
+        let c = self.c();
+        let mut s = c.prepare("SELECT * FROM messages WHERE question LIKE '%\"approval\":true%'").unwrap();
+        let all = s.query_map([], message_row).unwrap().filter_map(Result::ok);
+        all.filter(|m| m.question.as_ref().is_some_and(|q| q["picked"].is_null())).collect()
+    }
+
+    // Approval rules
+
+    pub fn rules(&self) -> Vec<Rule> {
+        let c = self.c();
+        let mut s = c.prepare("SELECT id, kind, pattern FROM rules ORDER BY kind, rowid").unwrap();
+        s.query_map([], |r| Ok(Rule { id: r.get(0)?, kind: r.get(1)?, pattern: r.get(2)? })).unwrap().filter_map(Result::ok).collect()
+    }
+
+    pub fn add_rule(&self, kind: &str, pattern: &str) {
+        self.c().execute("INSERT INTO rules (id, kind, pattern) VALUES (?, ?, ?)", [&crate::short_id(), kind, pattern]).unwrap();
+    }
+
+    pub fn delete_rule(&self, id: &str) {
+        self.c().execute("DELETE FROM rules WHERE id = ?", [id]).unwrap();
+    }
+
+    // Vault: values are sealed by vault.rs before they get here
+
+    /// Names and notes only.
+    pub fn secrets(&self) -> Vec<(String, String)> {
+        let c = self.c();
+        let mut s = c.prepare("SELECT name, note FROM secrets ORDER BY name").unwrap();
+        s.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().filter_map(Result::ok).collect()
+    }
+
+    pub fn secret(&self, name: &str) -> Option<Vec<u8>> {
+        self.c().query_row("SELECT data FROM secrets WHERE name = ?", [name], |r| r.get(0)).optional().ok().flatten()
+    }
+
+    pub fn set_secret(&self, name: &str, note: &str, data: &[u8]) {
+        self.c().execute("INSERT OR REPLACE INTO secrets (name, note, data) VALUES (?, ?, ?)", params![name, note, data]).unwrap();
+    }
+
+    pub fn delete_secret(&self, name: &str) {
+        self.c().execute("DELETE FROM secrets WHERE name = ?", [name]).unwrap();
+    }
+
+    // Apps
+
+    pub fn apps(&self) -> Vec<AppConn> {
+        let c = self.c();
+        let mut s = c.prepare("SELECT name, url, secret FROM apps ORDER BY name").unwrap();
+        s.query_map([], |r| Ok(AppConn { name: r.get(0)?, url: r.get(1)?, secret: r.get(2)? })).unwrap().filter_map(Result::ok).collect()
+    }
+
+    pub fn app(&self, name: &str) -> Option<AppConn> {
+        self.apps().into_iter().find(|a| a.name == name)
+    }
+
+    pub fn set_app(&self, a: &AppConn) {
+        self.c().execute("INSERT OR REPLACE INTO apps (name, url, secret) VALUES (?, ?, ?)", params![a.name, a.url, a.secret]).unwrap();
+    }
+
+    pub fn delete_app(&self, name: &str) {
+        self.c().execute("DELETE FROM apps WHERE name = ?", [name]).unwrap();
     }
 }

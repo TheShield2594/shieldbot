@@ -184,7 +184,7 @@ function when(ts) {
 
 function renderMessage(m, prev) {
   let out = !prev || m.at - prev.at > 30 * 60000 ? `<div class="timestamp">${when(m.at)}</div>` : "";
-  if (m.role === "routine") return out + `<div class="timestamp routine">Routine · ${esc(m.text)}</div>`;
+  if (m.role === "routine") return out + `<div class="timestamp routine">Routine · ${esc(m.text.split("\n\n[webhook data ")[0])}</div>`;
   if (m.role === "peer" || m.role === "reply") {
     const who = bot(m.fromBot)?.name || "another Bot";
     const label = m.role === "peer" ? `From ${esc(who)}` : `Reply from ${esc(who)}`;
@@ -198,6 +198,8 @@ function renderMessage(m, prev) {
     const q = m.question;
     out += `<div class="msg-row bot"><div class="bubble question ${q.picked != null ? "answered" : ""}" data-id="${m.id}">
       <h4>${esc(q.title)}</h4>
+      ${q.approval ? `<div class="from">${esc(q.tool)}</div><pre><code>${esc(q.detail)}</code></pre>` : ""}
+      ${q.picked === -1 ? `<div class="from">Expired. It didn't run.</div>` : ""}
       ${q.handoff && q.picked == null ? `<button class="open-screen">Open screen</button>` : ""}
       ${q.options.map((o, k) => `<button class="option ${q.picked === k ? "picked" : ""}" data-k="${k}">
         <span class="key">${"ABCDEF"[k]}</span>${esc(o)}</button>`).join("")}
@@ -256,6 +258,8 @@ function markRead() {
     api("POST", `/api/bots/${b.id}/read`).catch(() => {});
   }
 }
+
+const setMobileChat = (on) => document.body.classList.toggle("in-chat", on); // phones show the list or the chat
 
 async function sendText(text, answer) {
   const b = bot(activeId);
@@ -376,6 +380,10 @@ function connect() {
       if (e.message.role === "bot") delete drafts[e.message.botId];
       if (e.bot) upsertBot(e.bot);
       if (e.message.botId === activeId) markRead();
+    } else if (e.type === "messageUpdate") {
+      const list = messages[e.message.botId];
+      const i = list?.findIndex((m) => m.id === e.message.id) ?? -1;
+      if (i >= 0) list[i] = e.message;
     } else if (e.type === "bot") {
       upsertBot(e.bot);
     } else if (e.type === "botDeleted") {
@@ -408,9 +416,10 @@ async function load(refresh) {
 // Events
 $("bot-list").addEventListener("click", (e) => {
   const row = e.target.closest(".bot-row");
-  if (row) open(row.dataset.id);
+  if (row) { setMobileChat(true); open(row.dataset.id); }
 });
-$("primary-bot").addEventListener("click", () => open(primary()?.id));
+$("primary-bot").addEventListener("click", () => { setMobileChat(true); open(primary()?.id); });
+$("back-btn").addEventListener("click", () => setMobileChat(false));
 
 $("messages").addEventListener("click", (e) => {
   if (e.target.closest("#stop")) return void api("POST", `/api/bots/${activeId}/stop`).catch(() => {});
@@ -498,6 +507,7 @@ $("nb-form").addEventListener("submit", async (e) => {
     const b = await api("POST", "/api/bots", { name, color: nb.color, shape: nb.shape, harness: nb.harness });
     upsertBot(b);
     closeNewBot();
+    setMobileChat(true);
     open(b.id);
   } catch (err) {
     $("nb-error").textContent = err.message;
@@ -532,7 +542,9 @@ function renderDetails() {
   if (el.hidden) { el.innerHTML = ""; syncAvatars(); return; }
   const toggle = (on, attrs) => `<button type="button" class="switch ${on ? "on" : ""}" ${attrs}><span></span></button>`;
   const routines = details.routines.length
-    ? details.routines.map((r) => `<div class="d-item"><div class="d-text"><div>${esc(r.name)}</div><div class="d-sub">${esc(r.cron)}</div></div>
+    ? details.routines.map((r) => `<div class="d-item"><div class="d-text"><div>${esc(r.name)}</div><div class="d-sub">${r.webhook ? "When its webhook is called" : esc(r.cron)}</div></div>
+        ${r.webhook ? `<button type="button" class="d-mini" data-hook="${r.id}">Address</button>` : ""}
+        <button type="button" class="d-mini" data-run="${r.id}" title="Run it now">Run</button>
         ${toggle(r.enabled, `data-routine="${r.id}" title="${r.enabled ? "Pause" : "Resume"}"`)}</div>`).join("")
     : `<div class="d-item d-empty">No routines yet.</div>`;
   const activity = `
@@ -556,6 +568,9 @@ function renderDetails() {
     <div class="d-card">
       <label class="d-item"><span class="d-text">Runs on</span>
         <select id="d-harness">${list.map((h) => `<option value="${h}" ${h === b.harness ? "selected" : ""}>${HARNESS_NAMES[h] || h}</option>`).join("")}</select></label>
+      <label class="d-item"><span class="d-text">Ask before acting</span>
+        <select id="d-approvals">${Object.entries({ auto: "Risky actions", strict: "Everything but reading", off: "Never" }).map(([v, l]) =>
+          `<option value="${v}" ${v === b.approvals ? "selected" : ""}>${l}</option>`).join("")}</select></label>
       <div class="d-item"><span class="d-text">Hide from sidebar</span>${toggle(b.hidden, 'id="d-hide"')}</div>
     </div>
     ${b.primary ? "" : `<div class="d-card"><button class="d-item d-link d-danger" id="d-delete">${ICONS.trash}<span>Delete Bot</span></button></div>`}`;
@@ -586,6 +601,14 @@ $("details").addEventListener("click", async (e) => {
   if (t.dataset.shape) return patchBot({ shape: t.dataset.shape });
   if (t.dataset.color) return patchBot({ color: t.dataset.color });
   if (t.id === "d-hide") return patchBot({ hidden: !bot(activeId).hidden });
+  if (t.dataset.run) return void api("POST", `/api/routines/${t.dataset.run}/run`).catch((err) => alert(err.message));
+  if (t.dataset.hook) {
+    try {
+      const h = await api("GET", `/api/routines/${t.dataset.hook}/hook`);
+      prompt("Give the outside service this address and key. The key goes in an \"Authorization: Bearer\" header, or in GitHub's Secret field.", `${location.origin}${h.path}   Key: ${h.key}`);
+    } catch (err) { alert(err.message); }
+    return;
+  }
   if (t.dataset.routine) {
     const r = details.routines.find((x) => x.id === t.dataset.routine);
     try { Object.assign(r, await api("PATCH", `/api/routines/${r.id}`, { enabled: !r.enabled })); } catch (err) { alert(err.message); }
@@ -598,7 +621,12 @@ $("details").addEventListener("click", async (e) => {
     }
   }
 });
-$("details").addEventListener("change", (e) => { if (e.target.id === "d-harness") patchBot({ harness: e.target.value }); });
+$("details").addEventListener("change", (e) => { 
+  if (e.target.id === "d-harness") patchBot({ harness: e.target.value });
+  if (e.target.id !== "d-approvals") return;
+  if (e.target.value === "off" && !confirm("Let this Bot do anything without asking? That includes deleting files, publishing, and using your Vault.")) return renderDetails();
+  patchBot({ approvals: e.target.value });
+});
 $("details").addEventListener("keydown", (e) => { if (e.target.id === "d-name" && e.key === "Enter") e.target.blur(); });
 $("details").addEventListener("focusout", (e) => {
   if (e.target.id !== "d-name") return;
@@ -607,6 +635,93 @@ $("details").addEventListener("focusout", (e) => {
   else e.target.value = bot(activeId)?.name ?? "";
 });
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && details.open && $("nb").hidden) closeDetails(); });
+
+// Settings window: approval rules, Vault, apps, and skills. Shared by all Bots.
+const settings = { tab: "approvals", rules: [], vault: { on: false, secrets: [] }, apps: [], skills: [] };
+const S_TABS = { approvals: "Approvals", vault: "Vault", apps: "Apps", skills: "Skills" };
+
+async function openSettings() {
+  $("settings").hidden = false;
+  try {
+    [settings.rules, settings.vault, settings.apps, settings.skills] =
+      await Promise.all(["rules", "secrets", "apps", "skills"].map((p) => api("GET", `/api/${p}`)));
+  } catch (err) { alert(err.message); }
+  renderSettings();
+}
+
+function renderSettings() {
+  $("s-tabs").innerHTML = Object.entries(S_TABS).map(([id, label]) => `<button data-tab="${id}" class="${settings.tab === id ? "on" : ""}">${label}</button>`).join("");
+  const row = (title, note, path, extra = "") => `<div class="d-item"><div class="d-text"><div class="s-title">${esc(title)}</div>${note ? `<div class="d-sub">${esc(note)}</div>` : ""}</div>${extra}
+    <button type="button" class="d-mini" data-remove="${esc(path)}" data-name="${esc(title)}">Remove</button></div>`;
+  const card = (rows, empty) => `<div class="d-card">${rows.join("") || `<div class="d-item d-empty">${empty}</div>`}</div>`;
+  const RULES = { ask: "Ask first", allow: "Always allow", exact: "Always allow, exactly this" };
+  const { rules, vault, apps, skills } = settings;
+  $("s-body").innerHTML = {
+    approvals: () => `<p>Bots ask before risky actions, like deleting, publishing, or sending data. Rules change that. <code>*</code> matches anything, and "Ask first" always wins.</p>
+      ${card(rules.map((r) => row(r.pattern, RULES[r.kind], `/api/rules/${r.id}`)), "No rules yet.")}
+      <form class="s-form" data-post="/api/rules"><select name="kind"><option value="ask">Ask first</option><option value="allow">Always allow</option></select>
+        <input name="pattern" placeholder="git push*" maxlength="1000" required /><button class="nb-btn primary">Add</button></form>`,
+    vault: () => vault.on ? `<p>Bots can use these without seeing them. You approve each use.</p>
+      ${card(vault.secrets.map((s) => row(s.name, s.note, `/api/secrets/${s.name}`)), "No secrets yet.")}
+      <form class="s-form" data-post="/api/secrets"><input name="name" placeholder="GITHUB_TOKEN" maxlength="60" required /><input name="value" type="password" placeholder="Value" autocomplete="new-password" required />
+        <input name="note" placeholder="What it's for" maxlength="200" /><button class="nb-btn primary">Save</button></form>`
+      : `<p>The Vault is off. Set <code>VAULT_KEY</code> on the server to a long random value and restart.</p>`,
+    apps: () => `<p>Connect an MCP server, and every Bot can use its tools. If it needs a token, save it in the Vault first. Bots never see it.</p>
+      ${card(apps.map((a) => row(a.name, a.url + (a.secret ? ` · ${a.secret}` : ""), `/api/apps/${a.name}`)), "No apps yet.")}
+      <form class="s-form" data-post="/api/apps"><input name="name" placeholder="notion" maxlength="40" required /><input name="url" type="url" placeholder="https://example.com/mcp" required />
+        <select name="secret"><option value="">No token</option>${vault.secrets.map((s) => `<option>${esc(s.name)}</option>`).join("")}</select><button class="nb-btn primary">Connect</button></form>`,
+    skills: () => `<p>Instructions every Bot can follow. To add one, get a task working once, then tell the Bot: "Save that as a skill."</p>
+      ${card(skills.map((s) => row(s.name, s.about, `/api/skills/${encodeURIComponent(s.name)}`, `<button type="button" class="d-mini" data-skill="${esc(s.name)}">View</button>`)), "No skills yet.")}
+      <pre class="s-skill" id="s-skill" hidden></pre>`,
+  }[settings.tab]();
+}
+
+function savedSettings(path, data) {
+  const key = path.split("/")[2];
+  settings[key === "secrets" ? "vault" : key] = data;
+  renderSettings();
+}
+const closeSettings = () => { $("settings").hidden = true; $("s-body").innerHTML = ""; };
+$("settings-btn").addEventListener("click", openSettings);
+$("s-close").addEventListener("click", closeSettings);
+$("settings").addEventListener("mousedown", (e) => { if (e.target === $("settings")) closeSettings(); });
+$("settings").addEventListener("click", async (e) => {
+  const t = e.target.closest("button");
+  if (!t) return;
+  if (t.dataset.tab) { settings.tab = t.dataset.tab; return renderSettings(); }
+  try {
+    if (t.dataset.skill) {
+      $("s-skill").textContent = (await api("GET", `/api/skills/${encodeURIComponent(t.dataset.skill)}`)).text;
+      $("s-skill").hidden = false;
+    }
+    if (t.dataset.remove && confirm(`Remove ${t.dataset.name}?`)) savedSettings(t.dataset.remove, await api("DELETE", t.dataset.remove));
+  } catch (err) { alert(err.message); }
+});
+$("settings").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const path = e.target.dataset.post;
+  try { savedSettings(path, await api("POST", path, Object.fromEntries(new FormData(e.target)))); } catch (err) { alert(err.message); }
+});
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("settings").hidden) closeSettings(); });
+
+// Dictation, in browsers that have it. The browser may send the audio to its maker's servers.
+const Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
+if (Speech) {
+  const mic = $("mic"), speech = new Speech();
+  let before = "", on = false;
+  speech.interimResults = true;
+  speech.onresult = (e) => { $("input").value = before + [...e.results].map((r) => r[0].transcript).join(""); };
+  speech.onend = () => { on = false; mic.classList.remove("on"); $("input").focus(); };
+  speech.onerror = (e) => { if (e.error === "not-allowed") alert("Allow the microphone for this site first."); };
+  mic.hidden = false;
+  mic.addEventListener("click", () => {
+    if (on) return speech.stop();
+    before = $("input").value ? `${$("input").value.trimEnd()} ` : "";
+    on = true;
+    mic.classList.add("on");
+    speech.start();
+  });
+}
 
 $("hidden-btn").addEventListener("click", () => { showHidden = !showHidden; renderSidebar(); });
 $("search-btn").addEventListener("click", () => {

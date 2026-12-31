@@ -2,7 +2,7 @@
 //! Limitation: Codex fixes its instructions when a session starts, so later memory
 //! changes reach it only through its memory file, not the system prompt.
 
-use super::{output, short, str_of, Adapter, AgentEvent, ModelOption, RunInput};
+use super::{output, GUARD_TIMEOUT, short, str_of, Adapter, AgentEvent, ModelOption, RunInput};
 use serde_json::Value;
 
 pub struct Codex;
@@ -24,6 +24,16 @@ impl Adapter for Codex {
         }
         if let Some(e) = &input.effort {
             a.extend(["-c".into(), format!("model_reasoning_effort={}", Value::String(e.clone()))]);
+        }
+        if let Some(botctl) = &input.guard {
+            // Codex lets a call through if a hook breaks, so `botctl guard` exits 2 (block) on every error.
+            let command = Value::String(format!("'{botctl}' guard"));
+            a.push("--dangerously-bypass-hook-trust".into());
+            a.extend(["-c".into(), "features.hooks=true".into()]);
+            a.extend(["-c".into(), format!("hooks.PreToolUse=[{{matcher=\"*\",hooks=[{{type=\"command\",command={command},timeout={GUARD_TIMEOUT}}}]}}]")]);
+        }
+        for (name, url) in &input.apps {
+            a.extend(["-c".into(), format!("mcp_servers.{name}={{url={},bearer_token_env_var=\"BOT_TOKEN\"}}", Value::String(url.clone()))]);
         }
         a.push("--".into());
         if let Some(id) = &input.session_id {
