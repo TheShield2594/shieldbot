@@ -31,6 +31,8 @@ pub struct Action {
     pub tool: String,
     pub detail: String,
     shell: bool,
+    /// Known to only read, or not. None = judge by the tool's name.
+    reads: Option<bool>,
 }
 
 impl Action {
@@ -45,7 +47,25 @@ impl Action {
             Some(c) if shell || tool == "apply_patch" => c,
             _ => serde_json::to_string_pretty(input).unwrap_or_default(),
         };
-        Action { tool: tool.into(), detail, shell }
+        Action { tool: tool.into(), detail, shell, reads: None }
+    }
+
+    /// An app's tool, when we know whether it only reads.
+    pub fn app(tool: String, input: &Value, reads: bool) -> Action {
+        Action { tool, detail: serde_json::to_string_pretty(input).unwrap_or_default(), shell: false, reads: Some(reads) }
+    }
+
+    /// The tool's name without `mcp__<app>__`.
+    fn short(&self) -> &str {
+        if self.is_app() { self.tool.splitn(3, "__").nth(2).unwrap_or(&self.tool) } else { &self.tool }
+    }
+
+    /// For approval cards. Composio's tool names already start with the app's name.
+    pub fn label(&self) -> String {
+        match self.tool.strip_prefix("mcp__").and_then(|t| t.split_once("__")) {
+            Some((app, tool)) if app != crate::composio::NAME => format!("{app}: {tool}"),
+            _ => self.short().into(),
+        }
     }
 
     pub fn is_app(&self) -> bool {
@@ -62,7 +82,7 @@ impl Action {
     }
 
     fn matches(&self, pattern: &str) -> bool {
-        glob(pattern, &self.detail) || glob(pattern, &self.key()) || glob(pattern, &self.tool)
+        glob(pattern, &self.detail) || glob(pattern, &self.key()) || glob(pattern, &self.tool) || glob(pattern, self.short())
     }
 }
 
@@ -97,8 +117,7 @@ pub fn review(a: &Action, p: &Policy) -> Option<String> {
     }
     let name = a.tool.to_lowercase();
     if a.is_app() {
-        let tool = name.rsplit("__").next().unwrap_or("");
-        let reads = words(tool).next().is_some_and(|w| READ_VERBS.contains(&w));
+        let reads = a.reads.unwrap_or_else(|| reads_by_name(&a.tool));
         return (!reads || p.strict).then(|| "It may change something in a connected app.".into());
     }
     if READ_TOOLS.contains(&name.as_str()) {
@@ -112,6 +131,23 @@ pub fn review(a: &Action, p: &Policy) -> Option<String> {
         return (p.strict && !own_notes).then(|| "Strict mode: it changes a file.".into());
     }
     Some("SuperBot doesn't know this tool.".into())
+}
+
+/// Judges an app's tool by its name: `list_pages`, `notion-search`, and `getJiraIssue` read.
+fn reads_by_name(tool: &str) -> bool {
+    let mut parts = tool.splitn(3, "__").skip(1);
+    let (app, tool) = (parts.next().unwrap_or("").to_lowercase(), parts.next().unwrap_or(""));
+    let mut spaced = String::new();
+    for c in tool.chars() {
+        if c.is_ascii_uppercase() && spaced.ends_with(|p: char| p.is_ascii_lowercase()) {
+            spaced.push(' ');
+        }
+        spaced.push(c);
+    }
+    let spaced = spaced.to_lowercase();
+    let list: Vec<&str> = words(&spaced).skip_while(|w| *w == app).collect();
+    // `get_or_create` and `find_and_replace` do more than read.
+    list.first().is_some_and(|w| READ_VERBS.contains(w)) && !list.iter().any(|w| ["or", "and", "replace"].contains(w))
 }
 
 const READ_VERBS: [&str; 14] =
@@ -313,6 +349,33 @@ mod tests {
     }
     fn sh(cmd: &str) -> bool {
         ask("Bash", json!({ "command": cmd }), false, &[])
+    }
+
+    #[test]
+    fn app_tools_by_name() {
+        for t in ["mcp__notes__get_note", "mcp__notion__notion-search", "mcp__atlassian__getJiraIssue", "mcp__linear__list_issues", "mcp__trello__trello_get_board"] {
+            assert!(!ask(t, json!({}), false, &[]), "should run: {t}");
+            assert!(ask(t, json!({}), true, &[]), "strict should ask: {t}");
+        }
+        for t in ["mcp__notes__send_note", "mcp__notion__notion-update-page", "mcp__atlassian__createJiraIssue", "mcp__x__get_or_create", "mcp__x__findAndReplace", "mcp__robinhood__place_order", "mcp__x__", "mcp__x"] {
+            assert!(ask(t, json!({}), false, &[]), "should ask: {t}");
+        }
+    }
+
+    #[test]
+    fn known_app_tools() {
+        let ask = |tool: &str, reads: bool, strict: bool, rules: &[(&str, &str)]| {
+            let rules: Vec<Rule> = rules.iter().map(|(k, p)| Rule { id: String::new(), kind: (*k).into(), pattern: (*p).into() }).collect();
+            review(&Action::app(tool.into(), &json!({ "to": "a" }), reads), &Policy { strict, rules: &rules, data_dir: "/data", open: &[] }).is_some()
+        };
+        let send = "mcp__composio__GMAIL_SEND_EMAIL";
+        assert!(ask(send, false, false, &[]));
+        assert!(!ask(send, false, false, &[("allow", send)]));
+        assert!(!ask(send, false, false, &[("allow", "GMAIL_*")]));
+        assert!(ask(send, false, false, &[("allow", "SLACK_*")]));
+        assert!(!ask("mcp__composio__GMAIL_FETCH_EMAILS", true, false, &[]));
+        assert!(ask("mcp__composio__GMAIL_FETCH_EMAILS", true, true, &[]));
+        assert!(ask("mcp__composio__GMAIL_FETCH_EMAILS", true, false, &[("ask", "GMAIL_*")]));
     }
 
     #[test]

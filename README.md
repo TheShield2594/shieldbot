@@ -111,7 +111,7 @@ Details: [VM specs](docs/background/grok-bot-computer-specs.md) and [running man
 - [Backend](docs/backend.md): how the server works, and how to run and deploy it.
 - [Docker](docs/docker.md): run it in a container.
 - [Approvals, Vault, apps, webhooks, skills](docs/approvals.md): how they work, and their limits.
-- [Connections](docs/connections.md): Slack, email, app sign-ins, and talking.
+- [Connections](docs/connections.md): apps like Gmail and Notion, Slack, email, and talking.
 - [Phone](docs/phone.md): home screen app, notifications, and TestFlight.
 - [Computer](docs/computer.md): Bot screens.
 

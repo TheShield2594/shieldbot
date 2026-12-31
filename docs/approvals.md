@@ -42,7 +42,7 @@ Don't leave `.env` readable by the user that runs `botd`, or Bots can read the k
 
 ## Apps
 
-Connect a remote MCP server by address, with a token from the Vault or a [sign-in](connections.md#app-sign-ins). Every Bot on every harness gets its tools. Calls go through `botd`, which adds the token, so Bots never see it.
+Pick one from the list, or connect a remote MCP server by address, with a token from the Vault or a [sign-in](connections.md#app-sign-ins). See [connections.md](connections.md#apps). Every Bot on every harness gets its tools. Calls go through `botd`, which adds the token, so Bots never see it.
 
 Not supported yet: servers started by a command.
 

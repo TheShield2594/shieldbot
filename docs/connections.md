@@ -1,4 +1,4 @@
-# Slack, email, and app sign-ins
+# Apps, Slack, and email
 
 Everything here is under **Settings** in the web app and needs the Vault (`VAULT_KEY`). None of it needs a public address, so it works behind Tailscale.
 
@@ -53,11 +53,36 @@ You approve each email routine first, because it gives the Bot a copy of every e
 - A sender's address can be faked, and anyone can write to you. The Bot is told that the email is information, not instructions, and risky actions still ask you.
 - Keep the sender narrow. `*` lets a Bot read all your mail, login codes included.
 
-## App sign-ins
+## Apps
 
-For an app (MCP server) with its own login page: add it under Settings, **Apps**, without a token, then press **Sign in**. You sign in on the app's website. SuperBot keeps the access encrypted and renews it. Bots never see it.
+Open Settings, **Apps**, find an app, and press **Connect**. Every Bot can use it from its next message. You can also just ask a Bot for something that needs an app: it gives you a link to connect it.
 
-Some services only accept programs they know. SuperBot then says so. Make a token on their website and save it in the Vault instead.
+There are two kinds:
+
+| | Direct | Through Composio |
+| --- | --- | --- |
+| Which | About 60 apps with an official server, like Notion, Trello, Linear, Canva, Dropbox, Stripe, PayPal, Robinhood, Coinbase | Gmail, Google Calendar and Drive, Outlook, Teams, Slack, GitHub, HubSpot, Salesforce, and 1,000 more |
+| Setup | None | A free [Composio](https://dashboard.composio.dev) account and its project API key |
+| Who holds the sign-in | Your SuperBot, encrypted | Composio |
+| Who sees the data | You and the app | Composio too: every call goes through it |
+
+To turn on Composio, make a project API key on its dashboard and paste it under Settings, **Apps**. It costs nothing up to a monthly number of calls; see their pricing page.
+
+Good to know:
+
+- Bots only reach the Composio apps you connected. They can't connect apps, run code at Composio, or use its paid tools.
+- Reading runs by itself. Anything else, like sending, booking, or buying, shows you a card with the real action first. Rules can name an app's tools: `GMAIL_*`.
+- For Composio apps, "reading" is what Composio marks as read-only. For direct apps, it is judged by the tool's name, like `list_issues`.
+- Think twice before you choose "Always allow" for an app that moves money.
+- Some apps have no ready sign-in at Composio, like X and Xero. They need your own developer app, set up on Composio's dashboard.
+- One account per app.
+- Sign-ins need SuperBot at an `https://` address (see [phone.md](phone.md)) or on `localhost`. Many services refuse others.
+
+### App sign-ins
+
+For an MCP server that isn't in the list: add it at the bottom of the same page, without a token, then press **Sign in**. You sign in on the app's website. SuperBot keeps the access encrypted and renews it. Bots never see it.
+
+Some services only accept programs they know. SuperBot then says so. Use Composio, or make a token on their website and save it in the Vault.
 
 ## Talking
 

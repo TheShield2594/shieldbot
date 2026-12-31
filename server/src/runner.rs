@@ -61,6 +61,7 @@ pub struct App {
     pub renewing: tokio::sync::Mutex<()>,
     /// How the Slack and email connections are doing, for Settings.
     links: Mutex<HashMap<&'static str, String>>,
+    pub hub: crate::composio::Hub,
     pub slack_changed: tokio::sync::Notify,
     pub mail_changed: tokio::sync::Notify,
     bots: Mutex<HashMap<String, BotState>>,
@@ -73,7 +74,7 @@ impl App {
     pub fn new(db: Db, cfg: Config, vault: Option<Vault>, apple: Option<crate::push::Apple>, screens: Option<Screens>) -> Arc<App> {
         // No redirects: they could carry an app's token to another site.
         let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().expect("HTTP client");
-        Arc::new(App { db, cfg, vault, apple, http, tx: broadcast::channel(1024).0, screens, logins: Mutex::default(), renewing: Default::default(), links: Mutex::default(), slack_changed: Default::default(), mail_changed: Default::default(), bots: Mutex::default(), waiters: Mutex::default(), closing: AtomicBool::new(false) })
+        Arc::new(App { db, cfg, vault, apple, http, tx: broadcast::channel(1024).0, screens, logins: Mutex::default(), renewing: Default::default(), links: Mutex::default(), hub: Default::default(), slack_changed: Default::default(), mail_changed: Default::default(), bots: Mutex::default(), waiters: Mutex::default(), closing: AtomicBool::new(false) })
     }
 
     pub fn set_link(&self, name: &'static str, status: &str) {
@@ -237,7 +238,7 @@ impl App {
                 effort: bot.effort.clone(),
                 env: self.bot_env(&bot.id).await,
                 guard: (bot.approvals != "off").then(|| self.cfg.bin_dir.join("botctl").display().to_string()),
-                apps: self.db.apps().into_iter().map(|a| (a.name.clone(), format!("{}/mcp/{}", self.cfg.api_url, a.name))).collect(),
+                apps: self.bot_apps(),
                 state_dir: self.bot_dir(&bot.id),
             };
 
@@ -301,6 +302,15 @@ impl App {
             }
             return;
         }
+    }
+
+    /// The apps a Bot can use: (name, address).
+    fn bot_apps(&self) -> Vec<(String, String)> {
+        let ready = (!crate::composio::names(self).is_empty()).then(|| crate::composio::NAME.to_string());
+        // Skips apps from the list whose sign-in isn't finished or has ended.
+        let usable = |a: &crate::connect::AppConn| a.signed_in || a.secret.is_some() || !crate::directory::has(&a.name, &a.url);
+        let own = self.db.apps().into_iter().filter(usable).map(|a| a.name).filter(|n| n != crate::composio::NAME);
+        own.chain(ready).map(|n| (n.clone(), format!("{}/mcp/{n}", self.cfg.api_url))).collect()
     }
 
     fn with_run<T: Default>(&self, bot_id: &str, f: impl FnOnce(&mut Run) -> T) -> T {
@@ -389,26 +399,44 @@ impl App {
         if bot.approvals == "off" {
             return Ok(());
         }
-        let action = Action::new(tool, input);
+        let actions = match crate::composio::unpack(self, tool, input).await {
+            Some(inside) => inside?,
+            None => vec![Action::new(tool, input)],
+        };
         let path = |p: PathBuf| p.display().to_string();
         let open = [path(self.bot_dir(&bot.id)), path(self.user_file()), path(self.skills_dir())];
         let policy = Policy { strict: bot.approvals == "strict", rules: &self.db.rules(), data_dir: &path(self.cfg.data_dir.clone()), open: &open };
-        match approvals::review(&action, &policy) {
-            None => Ok(()),
-            Some(why) => self.approve(bot, &action.tool, &action.detail, &why, Some(action.always()), wait).await,
-        }
+        let asks: Vec<(&Action, String)> = actions.iter().filter_map(|a| approvals::review(a, &policy).map(|why| (a, why))).collect();
+        let (tool, detail, mut why, always) = match asks.as_slice() {
+            [] => return Ok(()),
+            [(a, why)] => {
+                let (kind, pattern) = a.always();
+                (a.label(), a.detail.clone(), vec![why.as_str()], (kind, vec![pattern]))
+            }
+            // Several app tools in one call: one card that shows them all.
+            many => {
+                let mut patterns: Vec<String> = many.iter().map(|(a, _)| a.always().1).collect();
+                patterns.sort();
+                patterns.dedup();
+                let detail: Vec<String> = many.iter().map(|(a, _)| format!("{}\n{}", a.label(), a.detail)).collect();
+                (format!("{} app actions", many.len()), detail.join("\n\n"), many.iter().map(|(_, w)| w.as_str()).collect(), ("allow", patterns))
+            }
+        };
+        why.dedup();
+        self.approve(bot, &tool, &detail, &why.join(" "), Some(always), wait).await
     }
 
     /// Shows an approval card and waits for the answer. `always` is the rule that
     /// "Always allow" saves.
-    pub async fn approve(self: &Arc<Self>, bot: &Bot, tool: &str, detail: &str, why: &str, always: Option<(&str, String)>, wait: Duration) -> Result<(), &'static str> {
+    pub async fn approve(self: &Arc<Self>, bot: &Bot, tool: &str, detail: &str, why: &str, always: Option<(&str, Vec<String>)>, wait: Duration) -> Result<(), &'static str> {
         const LIMIT: usize = 6000;
         let long = detail.chars().count() > LIMIT;
         let shown = if long { format!("{}\n\n[Cut here. The full action is longer.]", detail.chars().take(LIMIT).collect::<String>()) } else { detail.to_string() };
         // Don't offer to always allow something the user can't see all of.
         let always = always.filter(|_| !long);
         let options = match &always {
-            Some((kind, _)) => vec!["Allow once", if *kind == "exact" { "Always allow exactly this" } else { "Always allow this tool" }, "Deny"],
+            Some(("exact", _)) => vec!["Allow once", "Always allow exactly this", "Deny"],
+            Some((_, tools)) => vec!["Allow once", if tools.len() == 1 { "Always allow this tool" } else { "Always allow these tools" }, "Deny"],
             None => vec!["Allow once", "Deny"],
         };
         let q = json!({ "title": format!("Can I do this? {why}"), "options": options, "approval": true, "tool": tool, "detail": shown });
@@ -433,8 +461,8 @@ impl App {
         match answer.and_then(|a| a.parse::<usize>().ok()).and_then(|i| options.get(i)) {
             Some(&"Deny") => Err("The user said no. Don't retry it or work around it. Tell them in one line what you didn't do."),
             Some(o) => {
-                if let Some((kind, pattern)) = always.filter(|_| o.starts_with("Always")) {
-                    self.db.add_rule(kind, &pattern);
+                if let Some((kind, patterns)) = always.filter(|_| o.starts_with("Always")) {
+                    patterns.iter().for_each(|p| self.db.add_rule(kind, p));
                 }
                 Ok(())
             }
@@ -604,7 +632,7 @@ They talk to you in a chat app, like messaging a coworker. Finish work end to en
 - Reusable instructions, shared by all Bots, in {skills_dir}/<name>/SKILL.md. When a task matches one, read its file first and follow it.
 - When the user asks you to save a skill, write that file. Start it with `---`, `name: <name>`, `description: <when to use it, in one line>`, `---`. Then: inputs, steps, how to check the result, and what needs approval. Never put passwords in it.
 {skills}
-{approvals}{vault}{screen}
+{approvals}{vault}{apps}{screen}
 ## Style
 - Reply like a teammate in chat: short, plain English. Markdown is fine.
 - Each separate text block you write is shown as its own chat bubble. Before long work, send a one-line heads-up.
@@ -624,6 +652,7 @@ Current time: {now}."#,
             // Full path: some harnesses run commands in a login shell that resets PATH.
             botctl = self.cfg.bin_dir.join("botctl").display(),
             skills_dir = self.skills_dir().display(),
+            apps = if self.vault.is_some() { apps_prompt(&crate::composio::names(self).join(", ")) } else { String::new() },
             screen = if self.screens.is_some() { screen_prompt(&self.cfg.bin_dir.join("botctl").display().to_string()) } else { String::new() },
             user = self.cfg.user_name,
             ws = self.cfg.workspace.display(),
@@ -668,6 +697,21 @@ fn vault_prompt(botctl: &str, secrets: &str) -> String {
 - Run a command with one: `{botctl} secret run NAME -- sh -c 'curl -H "Authorization: Bearer $NAME" https://...'`. Use single quotes, so your own shell doesn't expand it. Its value is hidden in the output.
 - Type one into a page: `{botctl} secret run NAME -- sh -c 'agent-browser fill @e3 "$NAME"'`.
 - The user approves each use. Never try to print, encode, or save a secret.
+"#
+    )
+}
+
+fn apps_prompt(connected: &str) -> String {
+    let hub = if connected.is_empty() {
+        String::new()
+    } else {
+        format!("- Connected through Composio: {connected}. Use them with the `composio` tools: search for the right tool, then run it.\n")
+    };
+    format!(
+        r#"
+## Connected apps
+{hub}- Prefer an app's tools over its website.
+- If the user needs an app like Gmail, Notion, or Trello that you have no tools for, give them this link with its name in lowercase: [Connect Trello](/?app=trello). It opens the app list. The app works from their next message.
 "#
     )
 }

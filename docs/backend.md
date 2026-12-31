@@ -69,6 +69,9 @@ All JSON. Browser auth: a cookie from `POST /login`. Scripts: HTTP Basic with an
 - `PATCH|DELETE /api/routines/:id` `{enabled?, name?, cron?, instruction?}`
 - `GET|POST|DELETE /api/push`, `POST /api/push/test`: notifications on this device
 - `GET /api/connections`, `POST|DELETE /api/connections/slack|mail`: Slack and the mailbox
+- `GET /api/directory`, `POST /api/directory/:name`: apps SuperBot connects to directly
+- `GET|POST|DELETE /api/composio`: the Composio key and connected apps
+- `GET /api/composio/apps?q=`, `POST|DELETE /api/composio/apps/:slug`: find, connect, disconnect
 - `POST /api/apps/:name/login`: starts an app sign-in, which ends at `/oauth/callback`
 - `GET /api/bots/:id/screen`: starts the Bot's screen and returns its live view URL
 - `POST /api/routines/:id/run`, `GET /api/routines/:id/hook`: a webhook routine's address and key

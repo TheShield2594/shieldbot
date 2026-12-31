@@ -25,7 +25,12 @@ pub struct AppConn {
 /// `/mcp/<app>`: forwards a Bot's MCP traffic to the app and adds its token, so the
 /// token never reaches the Bot.
 pub async fn proxy(State(app): State<Arc<App>>, Path(name): Path<String>, req: Request) -> Result<Response, ApiError> {
-    let conn = app.db.app(&name).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "App not found".into()))?;
+    let hub = if name == crate::composio::NAME { crate::composio::mcp(&app) } else { None };
+    let conn = match &hub {
+        Some((url, _)) => Some(AppConn { name: name.clone(), url: url.clone(), secret: None, signed_in: false }),
+        None => app.db.app(&name),
+    };
+    let conn = conn.ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "App not found".into()))?;
     let bad = |m: String| ApiError(StatusCode::BAD_GATEWAY, m);
     let (parts, body) = req.into_parts();
     let body = axum::body::to_bytes(body, 10 << 20).await.map_err(|_| bad("Request is too large".into()))?;
@@ -37,12 +42,15 @@ pub async fn proxy(State(app): State<Arc<App>>, Path(name): Path<String>, req: R
                 out = out.header(k, v);
             }
         }
-        if let Some(t) = token {
+        if let Some((_, key)) = &hub {
+            out = out.header("x-api-key", key);
+        } else if let Some(t) = token {
             out = out.bearer_auth(t);
         }
         out.send().await.map_err(|_| bad(format!("Can't reach {name}")))
     };
     let mut token = match &conn.secret {
+        _ if hub.is_some() => None,
         Some(s) => Some(app.secret(s).ok_or_else(|| bad(format!("The Vault can't open {s}")))?),
         None => crate::oauth::token(&app, &name, None).await.map_err(bad)?,
     };
@@ -56,6 +64,9 @@ pub async fn proxy(State(app): State<Arc<App>>, Path(name): Path<String>, req: R
     }
     // Not passed on as 401: the harness would try to sign in by itself.
     if res.status() == StatusCode::UNAUTHORIZED {
+        if hub.is_some() {
+            return Err(bad("Composio didn't accept the key. Ask the user to open Settings, Apps, and save a new one.".into()));
+        }
         if signed_in && token.is_none() {
             // It has just ended. Without this, the app's tools would quietly disappear.
             let (app, text) = (app.clone(), format!("{name} needs you to sign in again. Open Settings, Apps."));

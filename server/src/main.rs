@@ -3,9 +3,11 @@
 
 mod adapters;
 mod approvals;
+mod composio;
 mod connect;
 mod cron;
 mod db;
+mod directory;
 mod login;
 mod mail;
 mod oauth;
@@ -164,6 +166,11 @@ async fn serve(password: String, vault_key: String, apns_key: String) {
         .route("/apps", get(list_apps).post(set_app))
         .route("/apps/{name}", delete(delete_app))
         .route("/apps/{name}/login", post(app_login))
+        .route("/directory", get(list_directory))
+        .route("/directory/{name}", post(add_from_directory))
+        .route("/composio", get(hub).post(set_hub).delete(delete_hub))
+        .route("/composio/apps", get(hub_apps))
+        .route("/composio/apps/{slug}", post(connect_app).delete(disconnect_app))
         .route("/connections", get(connections))
         .route("/connections/{name}", post(set_connection).delete(delete_connection))
         .route("/push", get(push_key).post(push_on).delete(push_off))
@@ -182,6 +189,7 @@ async fn serve(password: String, vault_key: String, apns_key: String) {
         .route("/login", post(log_in))
         .route("/logout", post(log_out))
         .route("/oauth/callback", get(app_signed_in))
+        .route("/connected", get(app_connected))
         .route("/hooks/{id}", post(connect::hook).layer(axum::extract::DefaultBodyLimit::max(1 << 20)))
         .route("/healthz", get(|| async { Json(json!({ "ok": true })) }))
         .with_state(app.clone());
@@ -702,7 +710,7 @@ async fn run_secret(State(app): State<AppState>, caller: Option<Extension<Caller
     let rule = format!("{tool}: {}", json!(cmd)); // the exact words, not just how they look joined
     let known = app.db.rules().iter().any(|r| r.kind == "exact" && r.pattern == rule);
     if bot.approvals != "off" && !known {
-        app.approve(&bot, &tool, &shown, "It uses a saved secret.", Some(("exact", rule)), COMMAND_WAIT).await.map_err(denied)?;
+        app.approve(&bot, &tool, &shown, "It uses a saved secret.", Some(("exact", vec![rule])), COMMAND_WAIT).await.map_err(denied)?;
     }
     let cwd = v["cwd"].as_str().map(PathBuf::from).filter(|p| p.is_dir()).unwrap_or(app.cfg.workspace.clone());
     Ok(vault::run(&cmd, &cwd, app.bot_env(&bot.id).await, &secrets, COMMAND_WAIT).await)
@@ -717,6 +725,9 @@ async fn list_apps(State(app): State<AppState>) -> Json<Value> {
 async fn set_app(State(app): State<AppState>, Json(v): Json<Value>) -> Res {
     let ok_name = |n: &&str| !n.is_empty() && n.len() <= 40 && n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
     let name = v["name"].as_str().filter(ok_name).ok_or_else(|| bad("Use a short name in lowercase letters and digits, like notion"))?;
+    if name == composio::NAME {
+        return Err(bad("That name is taken. Add Composio with its key instead."));
+    }
     let url = v["url"].as_str().map(str::trim).unwrap_or("");
     let url = reqwest::Url::parse(url).ok().filter(|u| ["http", "https"].contains(&u.scheme())).ok_or_else(|| bad("The address must start with https://"))?;
     let secret = v["secret"].as_str().filter(|s| !s.is_empty()).map(String::from);
@@ -749,7 +760,7 @@ async fn app_login(State(app): State<AppState>, Path(name): Path<String>, h: Hea
     Ok(Json(json!({ "url": url })))
 }
 
-async fn app_signed_in(State(app): State<AppState>, axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>) -> Response {
+async fn app_signed_in(State(app): State<AppState>, q: Query) -> Response {
     let get = |k: &str| q.get(k).map_or("", String::as_str);
     let (code, text) = match (get("code"), get("state")) {
         ("", _) | (_, "") => (StatusCode::BAD_REQUEST, "The sign-in was cancelled.".into()),
@@ -758,9 +769,86 @@ async fn app_signed_in(State(app): State<AppState>, axum::extract::Query(q): axu
             Err(e) => (StatusCode::BAD_REQUEST, e),
         },
     };
+    notice(code, &text)
+}
+
+/// A small page for a browser that isn't logged in to SuperBot. `text` is not escaped.
+fn notice(code: StatusCode, text: &str) -> Response {
     let html = page("login.html");
     let head = html.split("<body>").next().unwrap_or("");
     (code, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], format!("{head}<body><div class=\"login\"><h1>SuperBot</h1><p>{text}</p><a class=\"nb-btn primary\" href=\"/\">Back to SuperBot</a></div></body></html>")).into_response()
+}
+
+async fn list_directory() -> Json<Value> {
+    Json(directory::APPS.iter().map(|a| json!({ "slug": a.name, "name": a.title, "about": a.about, "url": reqwest::Url::parse(a.url).map(String::from).unwrap_or_default() })).collect())
+}
+
+/// Adds an app from the list and starts its sign-in.
+async fn add_from_directory(State(app): State<AppState>, Path(name): Path<String>, h: HeaderMap) -> Res {
+    let entry = directory::find(&name).ok_or_else(|| not_found("App"))?;
+    let new = match app.db.app(&name) {
+        Some(a) if !directory::has(&name, &a.url) => return Err(bad(format!("You already have an app named {name}. Remove it first."))),
+        Some(_) => false,
+        None => {
+            let _ = set_app(State(app.clone()), Json(json!({ "name": name, "url": entry.url }))).await?;
+            true
+        }
+    };
+    let started = app_login(State(app.clone()), Path(name.clone()), h).await;
+    if started.is_err() && new {
+        let _ = delete_app(State(app), Path(name)).await;
+    }
+    started
+}
+
+// Ready-made apps, through Composio
+
+async fn hub(State(app): State<AppState>) -> Json<Value> {
+    let problem = composio::refresh(&app).await.err();
+    let mut v = composio::status(&app);
+    v["error"] = json!(problem);
+    Json(v)
+}
+
+async fn set_hub(State(app): State<AppState>, Json(v): Json<Value>) -> Res {
+    composio::set_key(&app, &field(&v, "key")?).await.map_err(bad)?;
+    Ok(Json(composio::status(&app)))
+}
+
+async fn delete_hub(State(app): State<AppState>) -> Json<Value> {
+    composio::forget(&app).await;
+    Json(composio::status(&app))
+}
+
+type Query = axum::extract::Query<std::collections::HashMap<String, String>>;
+
+async fn hub_apps(State(app): State<AppState>, q: Query) -> Res {
+    let search: String = q.get("q").map_or("", |s| s.trim()).chars().take(60).collect();
+    Ok(Json(composio::catalogue(&app, &search).await.map_err(bad)?))
+}
+
+fn slug(s: &str) -> Result<&str, ApiError> {
+    Some(s).filter(|s| composio::valid_slug(s)).ok_or_else(|| not_found("App"))
+}
+
+async fn connect_app(State(app): State<AppState>, Path(name): Path<String>, h: HeaderMap) -> Res {
+    let origin = h.get(header::ORIGIN).and_then(|o| o.to_str().ok()).ok_or_else(|| bad("Connect from the web app"))?;
+    let url = composio::connect(&app, slug(&name)?, origin).await.map_err(bad)?;
+    Ok(Json(json!({ "url": url })))
+}
+
+async fn disconnect_app(State(app): State<AppState>, Path(name): Path<String>) -> Res {
+    composio::disconnect(&app, slug(&name)?).await.map_err(bad)?;
+    Ok(Json(composio::status(&app)))
+}
+
+/// Composio sends the browser here afterwards. Only a message: the server asks Composio itself.
+async fn app_connected(q: Query) -> Response {
+    if q.get("status").is_none_or(|s| s == "success") {
+        notice(StatusCode::OK, "All set. Your Bots can use the app in a few seconds.")
+    } else {
+        notice(StatusCode::BAD_REQUEST, "The app wasn't connected. Try again in Settings, Apps.")
+    }
 }
 
 // Connections: Slack and the user's mailbox

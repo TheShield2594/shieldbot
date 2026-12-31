@@ -97,6 +97,7 @@ function md(src) {
     .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
     .replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>")
     .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
+    .replace(/\[([^\]]+)\]\(\/\?app=([\w -]+)\)/g, '<a href="/?app=$2">$1</a>')
     .replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/g, '$1<a href="$2" target="_blank" rel="noopener">$2</a>');
   return s.split(/\n{2,}/).map((para) => {
     const lines = para.split("\n");
@@ -392,6 +393,8 @@ function connect() {
       if (i >= 0) list[i] = e.message;
     } else if (e.type === "bot") {
       upsertBot(e.bot);
+    } else if (e.type === "apps") {
+      if (!$("settings").hidden && settings.tab === "apps") loadStore();
     } else if (e.type === "botDeleted") {
       bots = bots.filter((b) => b.id !== e.botId);
       if (activeId === e.botId) return void open(primary()?.id);
@@ -700,8 +703,8 @@ async function openSettings() {
   settings.push = await pushState();
   $("settings").hidden = false;
   try {
-    [settings.rules, settings.vault, settings.apps, settings.skills, settings.connections] =
-      await Promise.all(["rules", "secrets", "apps", "skills", "connections"].map((p) => api("GET", `/api/${p}`)));
+    [settings.rules, settings.vault, settings.apps, settings.skills, settings.connections, store.direct] =
+      await Promise.all(["rules", "secrets", "apps", "skills", "connections", "directory"].map((p) => api("GET", `/api/${p}`)));
   } catch (err) { alert(err.message); }
   renderSettings();
 }
@@ -736,8 +739,9 @@ function renderSettings() {
       <form class="s-form" data-post="/api/secrets"><input name="name" placeholder="GITHUB_TOKEN" maxlength="60" required /><input name="value" type="password" placeholder="Value" autocomplete="new-password" required />
         <input name="note" placeholder="What it's for" maxlength="200" /><button class="nb-btn primary">Save</button></form>`
       : `<p>The Vault is off. Set <code>VAULT_KEY</code> on the server to a long random value and restart.</p>`,
-    apps: () => `<p>Connect an MCP server, and every Bot can use its tools. If it needs a sign-in, add it, then press Sign in. If it needs a token, save that in the Vault first. Bots never see either.</p>
-      ${card(apps.map((a) => row(a.name, a.url + (a.secret ? ` · ${a.secret}` : a.signed_in ? " · Signed in" : ""), `/api/apps/${a.name}`,
+    apps: () => `<div id="store"></div>
+      <h3 class="s-head">Your own servers</h3><p>Connect an MCP server, and every Bot can use its tools. If it needs a sign-in, add it, then press Sign in. If it needs a token, save that in the Vault first. Bots never see either.</p>
+      ${card(apps.filter((a) => !fromList(a)).map((a) => row(a.name, a.url + (a.secret ? ` · ${a.secret}` : a.signed_in ? " · Signed in" : ""), `/api/apps/${a.name}`,
         a.secret ? "" : `<button type="button" class="d-mini" data-login="${esc(a.name)}">${a.signed_in ? "Sign in again" : "Sign in"}</button>`)), "No apps yet.")}
       <form class="s-form" data-post="/api/apps"><input name="name" placeholder="notion" maxlength="40" required /><input name="url" type="url" placeholder="https://example.com/mcp" required />
         <select name="secret"><option value="">No token</option>${vault.secrets.map((s) => `<option>${esc(s.name)}</option>`).join("")}</select><button class="nb-btn primary">Connect</button></form>`,
@@ -754,7 +758,76 @@ function renderSettings() {
       ${card(skills.map((s) => row(s.name, s.about, `/api/skills/${encodeURIComponent(s.name)}`, `<button type="button" class="d-mini" data-skill="${esc(s.name)}">View</button>`)), "No skills yet.")}
       <pre class="s-skill" id="s-skill" hidden></pre>`,
   }[settings.tab]();
+  if (settings.tab === "apps") loadStore();
 }
+
+// Ready-made apps, through Composio.
+const store = { on: false, vault: false, apps: [], direct: [], q: "", turn: 0 };
+/** Apps the user added from the list, not by address. */
+const fromList = (a) => !a.secret && store.direct.some((d) => d.slug === a.name && d.url === a.url);
+const NEEDS = { key: "Asks for a key from that app", setup: "Needs your own developer app at Composio" };
+async function loadStore() {
+  if (!$("store").innerHTML) $("store").innerHTML = "<p>Loading your apps…</p>";
+  try {
+    settings.apps = await api("GET", "/api/apps");
+    Object.assign(store, await api("GET", "/api/composio"));
+  } catch (err) { store.error = err.message; }
+  renderStore();
+}
+function renderStore() {
+  const el = $("store");
+  if (!el) return;
+  if (!store.vault) return void (el.innerHTML = "<p>Connecting Gmail, Calendar, Notion, and many more needs the Vault. Set <code>VAULT_KEY</code> on the server to a long random value and restart.</p>");
+  const direct = settings.apps.filter(fromList).map((a) => ({ ...store.direct.find((d) => d.slug === a.name), ok: a.signed_in, remove: `/api/apps/${a.name}`, connect: `/api/directory/${a.name}` }));
+  const hub = store.apps.map((a) => ({ ...a, remove: `/api/composio/apps/${a.slug}`, connect: `/api/composio/apps/${a.slug}` }));
+  const mine = [...direct, ...hub].sort((a, b) => a.name.localeCompare(b.name));
+  el.innerHTML = `${store.error ? `<p>${esc(store.error)}.</p>` : ""}${mine.length ? `<div class="d-card">${mine.map((a) => appRow(a, a.ok ? "Connected" : "Needs a sign-in",
+      (a.ok ? "" : `<button type="button" class="d-mini" data-connect="${esc(a.connect)}">Sign in</button>`) + `<button type="button" class="d-mini" data-disconnect="${esc(a.remove)}" data-name="${esc(a.name)}">Disconnect</button>`)).join("")}</div>` : "<p>Pick an app and sign in. Every Bot can use it then.</p>"}
+    <div class="s-form"><input id="store-q" type="search" placeholder="Search apps" maxlength="60" aria-label="Search apps" value="${esc(store.q)}" /></div>
+    <div id="store-list" class="d-card s-store"></div>
+    ${store.on ? `<div class="s-form"><button type="button" class="d-mini" data-hub="off">Remove the Composio key</button></div>`
+      : `<h3 class="s-head">Google, Microsoft, Slack, GitHub, and 1,000 more</h3>
+    <p>These connect through <a href="https://dashboard.composio.dev" target="_blank" rel="noopener">Composio</a>, an outside service with a free plan. Make a project API key there and paste it here. Composio keeps these sign-ins, and what your Bots do in these apps goes through it.</p>
+    <form class="s-form" id="hub-key"><input name="key" type="password" placeholder="Composio API key" maxlength="200" autocomplete="off" required /><button class="nb-btn primary">Turn on</button></form>`}`;
+  findApps();
+}
+const appRow = (a, note, buttons) => `<div class="d-item">${/^https:/.test(a.logo) ? `<img class="s-logo" src="${esc(a.logo)}" alt="" loading="lazy" />` : `<span class="s-logo">${esc(a.name[0].toUpperCase())}</span>`}<div class="d-text"><div class="s-title">${esc(a.name)}</div><div class="d-sub s-about">${esc(note)}</div></div>${buttons}</div>`;
+async function findApps() {
+  const turn = ++store.turn, list = $("store-list");
+  const q = store.q.toLowerCase();
+  const direct = store.direct.filter((d) => !settings.apps.some((a) => a.name === d.slug) && `${d.slug} ${d.name} ${d.about}`.toLowerCase().includes(q))
+    .map((d) => ({ ...d, connect: `/api/directory/${d.slug}` }));
+  const show = (hub, note = "") => {
+    if (turn !== store.turn || !list?.isConnected) return;
+    const all = q ? [...direct, ...hub] : [...hub, ...direct];
+    list.innerHTML = all.map((a) => appRow(a, NEEDS[a.needs] ?? a.about ?? "", `<button type="button" class="d-mini" data-connect="${esc(a.connect)}">Connect</button>`)).join("")
+      + (note || !all.length ? `<div class="d-item d-empty">${esc(note || (store.on ? "Nothing new by that name." : "Not in this list. Composio below may have it."))}</div>` : "");
+  };
+  if (!store.on) return show([]);
+  try {
+    const found = await api("GET", `/api/composio/apps?q=${encodeURIComponent(store.q)}`);
+    show(found.filter((a) => !store.apps.some((c) => c.slug === a.slug)).map((a) => ({ ...a, connect: `/api/composio/apps/${a.slug}` })));
+  } catch (err) { show([], err.message); }
+}
+let storeTimer;
+$("settings").addEventListener("input", (e) => {
+  if (e.target.id !== "store-q") return;
+  store.q = e.target.value.trim();
+  clearTimeout(storeTimer);
+  storeTimer = setTimeout(findApps, 300);
+});
+/** Opens the app list, searching for `q`. Used by links a Bot sends. */
+function openStore(q) {
+  store.q = q;
+  settings.tab = "apps";
+  openSettings();
+}
+document.addEventListener("click", (e) => {
+  const link = e.target.closest?.('a[href^="/?app="]');
+  if (!link) return;
+  e.preventDefault();
+  openStore(new URL(link.href).searchParams.get("app"));
+});
 
 function savedSettings(path, data) {
   const key = path.split("/")[2];
@@ -778,6 +851,18 @@ $("settings").addEventListener("click", async (e) => {
     }
     if (t.id === "change-server") { await pushOff().catch(() => {}); return void iphone.postMessage("server"); }
     if (t.id === "push-test" && !(await api("POST", "/api/push/test")).sent) alert("The push service didn't accept it. Turn notifications off and on again.");
+    if (t.dataset.connect) {
+      t.disabled = true;
+      return void (location.href = (await api("POST", t.dataset.connect).finally(() => { t.disabled = false; })).url);
+    }
+    if (t.dataset.disconnect && confirm(`Disconnect ${t.dataset.name}? Your Bots can't use it then.`)) {
+      await api("DELETE", t.dataset.disconnect);
+      return loadStore();
+    }
+    if (t.dataset.hub && confirm("Remove the key? Your Bots lose these apps. The sign-ins stay at Composio.")) {
+      Object.assign(store, await api("DELETE", "/api/composio"));
+      return renderStore();
+    }
     if (t.dataset.login) return void (location.href = (await api("POST", `/api/apps/${t.dataset.login}/login`)).url);
     if (t.dataset.skill) {
       $("s-skill").textContent = (await api("GET", `/api/skills/${encodeURIComponent(t.dataset.skill)}`)).text;
@@ -788,6 +873,10 @@ $("settings").addEventListener("click", async (e) => {
 });
 $("settings").addEventListener("submit", async (e) => {
   e.preventDefault();
+  if (e.target.id === "hub-key") {
+    try { Object.assign(store, await api("POST", "/api/composio", Object.fromEntries(new FormData(e.target)))); renderStore(); } catch (err) { alert(err.message); }
+    return;
+  }
   const path = e.target.dataset.post;
   if (!path) { await pushOff().catch(() => {}); return void e.target.submit(); } // Log out
   try { savedSettings(path, await api("POST", path, Object.fromEntries(new FormData(e.target)))); } catch (err) { alert(err.message); }
@@ -908,6 +997,8 @@ window.addEventListener("focus", () => { markRead(); renderSidebar(); });
 
 const linked = new URLSearchParams(location.search).get("bot"); // opened from a notification
 if (linked) { activeId = linked; setMobileChat(true); }
+const wanted = new URLSearchParams(location.search).get("app"); // an app list link
 if (location.search) history.replaceState(null, "", "/");
 const ready = load();
+if (wanted !== null) ready.then(() => openStore(wanted));
 ready.then(connect).catch((err) => { $("messages").innerHTML = `<div class="timestamp">Can't reach the server: ${esc(err.message)}</div>`; });
