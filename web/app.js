@@ -54,8 +54,9 @@ function avatar(color, shape = "waddle", size = 48, ring = false) {
 
 // What a Bot is doing, as an avatar state.
 function avatarState(b) {
+  if (b.attention === "question") return "waiting"; // first: a Bot waiting on a handoff is still "working"
   if (b.working) return b.status === "Thinking" ? "thinking" : "working";
-  return { question: "waiting", error: "blocked" }[b.attention] ?? "idle";
+  return b.attention === "error" ? "blocked" : "idle";
 }
 
 // A Bot's avatar in one place on the page (slot). Animated ones start as an empty box that syncAvatars() fills.
