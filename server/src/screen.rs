@@ -65,6 +65,11 @@ impl Screens {
         })
     }
 
+    /// Whether a live view may be on this local port.
+    pub fn owns_port(&self, port: u16) -> bool {
+        (1..=self.max).any(|slot| port == 6800 + self.base + slot)
+    }
+
     fn info(&self, s: &Screen) -> Info {
         let n = self.base + s.slot;
         Info {
@@ -172,10 +177,24 @@ async fn stop(bot_id: &str, s: Screen) {
     drop(s); // kill_on_drop stops Xvfb, D-Bus, Openbox, and voxl
 }
 
+/// Chromium won't open a profile that another computer has locked. After a Docker
+/// rebuild that other computer is the old container, which is gone.
+fn clear_old_lock(profile: &Path) {
+    let host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+    let lock = std::fs::read_link(profile.join("SingletonLock")).unwrap_or_default(); // -> <hostname>-<pid>
+    let Some((locked_by, _)) = lock.to_str().and_then(|l| l.rsplit_once('-')) else { return };
+    if !host.is_empty() && locked_by != host.trim() {
+        for f in ["SingletonLock", "SingletonSocket", "SingletonCookie"] {
+            let _ = std::fs::remove_file(profile.join(f));
+        }
+    }
+}
+
 /// Environment for a Bot's harness, so its tools draw on its own screen and keep
 /// their own browser profile (sign-ins persist).
 pub fn bot_env(info: &Info, bot_id: &str, bot_dir: &Path) -> HashMap<String, String> {
     let profile = bot_dir.join("browser");
+    clear_old_lock(&profile);
     HashMap::from([
         ("DISPLAY".into(), info.display.clone()),
         ("DBUS_SESSION_BUS_ADDRESS".into(), info.bus.clone()),
@@ -188,4 +207,32 @@ pub fn bot_env(info: &Info, bot_id: &str, bot_dir: &Path) -> HashMap<String, Str
         ("QT_ACCESSIBILITY".into(), "1".into()),
         ("ACCESSIBILITY_ENABLED".into(), "1".into()),
     ])
+}
+
+/// `/screen/<port>/...`: passes the live view through, WebSocket included, so one
+/// address serves everything.
+pub async fn proxy(mut req: axum::extract::Request, port: u16) -> Result<axum::response::Response, String> {
+    use axum::http::{header, uri::PathAndQuery, Uri, Version};
+    use hyper_util::rt::TokioIo;
+    let full = req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_default();
+    let rest = full.strip_prefix(&format!("/screen/{port}")).filter(|r| r.starts_with('/')).unwrap_or("/");
+    *req.uri_mut() = Uri::from(rest.parse::<PathAndQuery>().map_err(|e| e.to_string())?);
+    *req.version_mut() = Version::HTTP_11;
+    // The live view has its own token. It doesn't need the user's login.
+    req.headers_mut().remove(header::COOKIE);
+    req.headers_mut().remove(header::AUTHORIZATION);
+    let stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.map_err(|_| "The screen isn't running")?;
+    let (mut send, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await.map_err(|e| e.to_string())?;
+    tokio::spawn(conn.with_upgrades());
+    let browser = hyper::upgrade::on(&mut req);
+    let mut res = send.send_request(req).await.map_err(|e| e.to_string())?;
+    if res.status() == axum::http::StatusCode::SWITCHING_PROTOCOLS {
+        let screen = hyper::upgrade::on(&mut res);
+        tokio::spawn(async move {
+            if let (Ok(a), Ok(b)) = tokio::join!(browser, screen) {
+                let _ = tokio::io::copy_bidirectional(&mut TokioIo::new(a), &mut TokioIo::new(b)).await;
+            }
+        });
+    }
+    Ok(res.map(axum::body::Body::new))
 }

@@ -48,7 +48,7 @@ Settings are in [.env.example](../.env.example). Keep `botctl` next to `botd`: t
 - Install the harness CLIs you want and log them in **as the user that runs `botd`**: `claude` (then `claude login` or `ANTHROPIC_API_KEY`), `codex` (`codex login` or `OPENAI_API_KEY`), `pi` (provider API key, e.g. `OPENROUTER_API_KEY`). Their env vars pass through to the Bots.
 - Run `botd` as a normal user, not root. Claude Code refuses to skip permissions as root.
 - Run it under systemd with `Restart=always`. It shuts down cleanly on SIGTERM.
-- Put HTTPS in front (e.g. Caddy) and set `AUTH_PASSWORD` and `HOST=0.0.0.0`, or keep `HOST=127.0.0.1` behind the proxy. The browser logs in with any username and that password.
+- Put HTTPS in front (e.g. Caddy) and set `AUTH_PASSWORD` and `HOST=0.0.0.0`, or keep `HOST=127.0.0.1` behind the proxy. You log in with that password. Set `X-Forwarded-Proto` in the proxy (Caddy does).
 - Proxies must not buffer `/api/events` (it's an SSE stream).
 - Set `TZ` to the user's time zone. Routines use it.
 - Back up `DATA_DIR`. `WORKSPACE_DIR` is the Bots' scratch and files.
@@ -56,7 +56,7 @@ Settings are in [.env.example](../.env.example). Keep `botctl` next to `botd`: t
 
 ## API
 
-All JSON. Browser auth: HTTP Basic with `AUTH_PASSWORD`. Each Bot has its own token, which only allows what `botctl` needs.
+All JSON. Browser auth: a cookie from `POST /login`. Scripts: HTTP Basic with any username and `AUTH_PASSWORD`. Each Bot has its own token, which only allows what `botctl` needs.
 
 - `GET /api/state`: user name, installed harnesses, all Bots
 - `GET /api/events`: SSE stream (`message`, `draft`, `status`, `bot`, `botDeleted`, `resync`)
@@ -67,6 +67,7 @@ All JSON. Browser auth: HTTP Basic with `AUTH_PASSWORD`. Each Bot has its own to
 - `POST /api/bots/:id/read`, `POST /api/bots/:id/stop`
 - `GET|POST /api/bots/:id/routines` `{name, cron, instruction}`, or `{name, webhook: true, instruction}`
 - `PATCH|DELETE /api/routines/:id` `{enabled?, name?, cron?, instruction?}`
+- `GET|POST|DELETE /api/push`, `POST /api/push/test`: notifications on this device
 - `GET /api/bots/:id/screen`: starts the Bot's screen and returns its live view URL
 - `POST /api/routines/:id/run`, `GET /api/routines/:id/hook`: a webhook routine's address and key
 - `POST /hooks/:id`: starts a webhook routine (its own key, no login)

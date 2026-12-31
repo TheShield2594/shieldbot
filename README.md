@@ -42,7 +42,7 @@ You message Bots like teammates. They finish work end to end and only ask you wh
 - **Skills**: save how a task is done, and every Bot can do it.
 - **Computer use**: Bots drive a real browser and desktop apps. Watch live or take over.
 
-Works on your phone too. Planned: Slack and team accounts.
+Works on your phone too, with notifications: [phone.md](docs/phone.md). Planned: Slack and Teams.
 
 ## How it works
 
@@ -76,7 +76,7 @@ set -a; . ./.env; set +a
 
 Then open the web app and say hi to SuperBot. Install and log in to the agent CLIs you want (`claude`, `codex`, `pi`) as the same user that runs `botd`.
 
-Or use Docker (no Bot screens yet): `cp .env.example .env`, set `AUTH_PASSWORD`, then `docker compose up -d --build`. See [Docker](docs/docker.md).
+Or use Docker: `cp .env.example .env`, set `AUTH_PASSWORD`, then `docker compose up -d --build`. See [Docker](docs/docker.md).
 
 Deploying on a VPS: see [Backend](docs/backend.md).
 
@@ -111,6 +111,7 @@ Details: [VM specs](docs/background/grok-bot-computer-specs.md) and [running man
 - [Backend](docs/backend.md): how the server works, and how to run and deploy it.
 - [Docker](docs/docker.md): run it in a container.
 - [Approvals, Vault, apps, webhooks, skills](docs/approvals.md): how they work, and their limits.
+- [Phone](docs/phone.md): home screen app, notifications, and TestFlight.
 - [Computer](docs/computer.md): Bot screens.
 
 ## Status

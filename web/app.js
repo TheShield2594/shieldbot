@@ -115,6 +115,7 @@ async function api(method, path, body) {
     headers: body ? { "content-type": "application/json" } : {},
     body: body ? JSON.stringify(body) : undefined,
   });
+  if (res.status === 401) location.reload(); // signed out: shows the login page
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
   return data;
@@ -369,8 +370,10 @@ $("screen-take").addEventListener("click", () => {
 });
 
 // Live updates
+let es = null;
 function connect() {
-  const es = new EventSource("/api/events");
+  es?.close();
+  es = new EventSource("/api/events");
   es.onmessage = (ev) => {
     const e = JSON.parse(ev.data);
     if (e.type === "resync") return void load(true);
@@ -402,6 +405,13 @@ function connect() {
   let opened = false;
   es.onopen = () => { if (opened) load(true); opened = true; };
 }
+
+// Phones cut the connection while the app is in the background.
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden || !es) return;
+  connect();
+  load(true).catch(() => {});
+});
 
 async function load(refresh) {
   const state = await api("GET", "/api/state");
@@ -637,10 +647,54 @@ $("details").addEventListener("focusout", (e) => {
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && details.open && $("nb").hidden) closeDetails(); });
 
 // Settings window: approval rules, Vault, apps, and skills. Shared by all Bots.
-const settings = { tab: "approvals", rules: [], vault: { on: false, secrets: [] }, apps: [], skills: [] };
-const S_TABS = { approvals: "Approvals", vault: "Vault", apps: "Apps", skills: "Skills" };
+const settings = { tab: "device", rules: [], vault: { on: false, secrets: [] }, apps: [], skills: [] };
+const S_TABS = { device: "This device", approvals: "Approvals", vault: "Vault", apps: "Apps", skills: "Skills" };
+
+// Notifications for this browser or phone.
+const worker = "serviceWorker" in navigator ? navigator.serviceWorker.register("sw.js").catch(() => null) : Promise.resolve(null);
+const subscription = async () => (await worker)?.pushManager?.getSubscription();
+// Inside the iPhone app, Apple delivers notifications, and the app gives us this phone's address.
+const iphone = window.webkit?.messageHandlers?.superbot;
+async function apnsOn() {
+  const device = await iphone.postMessage("push");
+  await api("POST", "/api/push", device);
+  localStorage.apns = device.apns;
+  localStorage.apnsSandbox = device.sandbox;
+}
+if (iphone && localStorage.apns) apnsOn().catch(() => {}); // the address can change
+
+async function pushState() {
+  if (iphone) return !(await api("GET", "/api/push")).apns ? "noapns" : localStorage.apns ? "on" : "off";
+  if (!window.isSecureContext) return "http";
+  const standalone = navigator.standalone || matchMedia("(display-mode: standalone)").matches;
+  if (!("PushManager" in window)) return /iPhone|iPad|Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1 && !standalone ? "install" : "none";
+  if (Notification.permission === "denied") return "blocked";
+  return (await subscription()) ? "on" : "off";
+}
+async function pushOn() {
+  if (iphone) return apnsOn();
+  if ((await Notification.requestPermission()) !== "granted") return;
+  const { key } = await api("GET", "/api/push");
+  await navigator.serviceWorker.ready;
+  const sub = await (await worker).pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
+  await api("POST", "/api/push", { ...sub.toJSON(), origin: location.origin });
+}
+async function pushOff() {
+  if (iphone) {
+    if (localStorage.apns) await api("DELETE", "/api/push", { apns: localStorage.apns, sandbox: localStorage.apnsSandbox === "true" });
+    return localStorage.removeItem("apns");
+  }
+  const sub = await subscription();
+  if (!sub) return;
+  await api("DELETE", "/api/push", { endpoint: sub.endpoint });
+  await sub.unsubscribe();
+}
+// Tapping a notification opens that Bot.
+window.openBot = (id) => ready.then(() => { if (bot(id)) { setMobileChat(true); open(id); } });
+navigator.serviceWorker?.addEventListener("message", (e) => window.openBot(e.data.bot));
 
 async function openSettings() {
+  settings.push = await pushState();
   $("settings").hidden = false;
   try {
     [settings.rules, settings.vault, settings.apps, settings.skills] =
@@ -657,6 +711,18 @@ function renderSettings() {
   const RULES = { ask: "Ask first", allow: "Always allow", exact: "Always allow, exactly this" };
   const { rules, vault, apps, skills } = settings;
   $("s-body").innerHTML = {
+    device: () => `<p>${{
+      on: "This device gets a notification when a Bot finishes or needs you.",
+      off: "Get a notification when a Bot finishes or needs you.",
+      blocked: "Notifications are blocked. Allow them for SuperBot in your browser or phone settings, then come back.",
+      install: "On an iPhone or iPad, open this page in Safari, tap Share, then Add to Home Screen. Open SuperBot from there to turn on notifications.",
+      noapns: "Your server can't send notifications to the iPhone app yet. See docs/phone.md.",
+      http: "Notifications need an https:// address. See docs/phone.md.",
+      none: "This browser can't show notifications.",
+    }[settings.push]}</p>
+      <div class="s-form">${{ on: '<button type="button" class="nb-btn primary" id="push-test">Send a test</button><button type="button" class="nb-btn" id="push-off">Turn off</button>',
+        off: '<button type="button" class="nb-btn primary" id="push-on">Turn on notifications</button>' }[settings.push] ?? ""}</div>
+      <form class="s-form" method="post" action="/logout"><button class="nb-btn">Log out</button>${iphone ? '<button type="button" class="nb-btn" id="change-server">Change server</button>' : ""}</form>`,
     approvals: () => `<p>Bots ask before risky actions, like deleting, publishing, or sending data. Rules change that. <code>*</code> matches anything, and "Ask first" always wins.</p>
       ${card(rules.map((r) => row(r.pattern, RULES[r.kind], `/api/rules/${r.id}`)), "No rules yet.")}
       <form class="s-form" data-post="/api/rules"><select name="kind"><option value="ask">Ask first</option><option value="allow">Always allow</option></select>
@@ -690,6 +756,14 @@ $("settings").addEventListener("click", async (e) => {
   if (!t) return;
   if (t.dataset.tab) { settings.tab = t.dataset.tab; return renderSettings(); }
   try {
+    if (t.id === "push-on" || t.id === "push-off") {
+      t.disabled = true;
+      await (t.id === "push-on" ? pushOn() : pushOff()).finally(() => { t.disabled = false; });
+      settings.push = await pushState();
+      return renderSettings();
+    }
+    if (t.id === "change-server") { await pushOff().catch(() => {}); return void iphone.postMessage("server"); }
+    if (t.id === "push-test" && !(await api("POST", "/api/push/test")).sent) alert("The push service didn't accept it. Turn notifications off and on again.");
     if (t.dataset.skill) {
       $("s-skill").textContent = (await api("GET", `/api/skills/${encodeURIComponent(t.dataset.skill)}`)).text;
       $("s-skill").hidden = false;
@@ -700,6 +774,7 @@ $("settings").addEventListener("click", async (e) => {
 $("settings").addEventListener("submit", async (e) => {
   e.preventDefault();
   const path = e.target.dataset.post;
+  if (!path) { await pushOff().catch(() => {}); return void e.target.submit(); } // Log out
   try { savedSettings(path, await api("POST", path, Object.fromEntries(new FormData(e.target)))); } catch (err) { alert(err.message); }
 });
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("settings").hidden) closeSettings(); });
@@ -734,4 +809,8 @@ $("messages").addEventListener("scroll", updateScrollBtn);
 $("scroll-down").addEventListener("click", () => $("messages").scrollTo({ top: $("messages").scrollHeight, behavior: "smooth" }));
 window.addEventListener("focus", () => { markRead(); renderSidebar(); });
 
-load().then(connect).catch((err) => { $("messages").innerHTML = `<div class="timestamp">Can't reach the server: ${esc(err.message)}</div>`; });
+const linked = new URLSearchParams(location.search).get("bot"); // opened from a notification
+if (linked) { activeId = linked; setMobileChat(true); }
+if (location.search) history.replaceState(null, "", "/");
+const ready = load();
+ready.then(connect).catch((err) => { $("messages").innerHTML = `<div class="timestamp">Can't reach the server: ${esc(err.message)}</div>`; });

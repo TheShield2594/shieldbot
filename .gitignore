@@ -44,3 +44,8 @@ test-results/
 .vscode/*
 !.vscode/extensions.json
 *.swp
+
+# iPhone app: your own team and bundle ID, and Xcode user files
+ios/Local.xcconfig
+xcuserdata/
+*.p8

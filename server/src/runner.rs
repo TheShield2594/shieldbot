@@ -45,6 +45,8 @@ pub struct App {
     pub cfg: Config,
     /// Every live update for the web app, as JSON text.
     pub tx: broadcast::Sender<String>,
+    /// None when APNS_KEY isn't set.
+    pub apple: Option<crate::push::Apple>,
     /// None when VAULT_KEY isn't set.
     pub vault: Option<Vault>,
     /// For calls to connected apps.
@@ -58,10 +60,10 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(db: Db, cfg: Config, vault: Option<Vault>, screens: Option<Screens>) -> Arc<App> {
+    pub fn new(db: Db, cfg: Config, vault: Option<Vault>, apple: Option<crate::push::Apple>, screens: Option<Screens>) -> Arc<App> {
         // No redirects: they could carry an app's token to another site.
         let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().expect("HTTP client");
-        Arc::new(App { db, cfg, vault, http, tx: broadcast::channel(1024).0, screens, bots: Mutex::default(), waiters: Mutex::default(), closing: AtomicBool::new(false) })
+        Arc::new(App { db, cfg, vault, apple, http, tx: broadcast::channel(1024).0, screens, bots: Mutex::default(), waiters: Mutex::default(), closing: AtomicBool::new(false) })
     }
 
     pub fn is_running(&self, bot_id: &str) -> bool {
@@ -172,6 +174,9 @@ impl App {
             self.db.set_status(msg.id, "done");
             if msg.role == "peer" {
                 self.answer_peer(&msg, before);
+            } else if let Some(m) = self.db.last_message(&bot_id).filter(|m| m.id > before && m.role == "bot") {
+                let title = m.question.as_ref().and_then(|q| q["title"].as_str()).unwrap_or("Done.");
+                crate::push::notify(&self, &bot_id, if m.text.is_empty() { title } else { &m.text });
             }
         }
         self.send(json!({ "type": "status", "botId": bot_id, "working": false }));
@@ -299,13 +304,14 @@ impl App {
     /// The Bot needs the user on its screen (a login, 2FA, a CAPTCHA). Posts a card
     /// with "Done" and waits for the answer, or None after `wait`; then the answer
     /// reaches the Bot later as a normal message.
-    pub async fn handoff(&self, bot: &Bot, text: &str, wait: Duration) -> Option<String> {
+    pub async fn handoff(self: &Arc<Self>, bot: &Bot, text: &str, wait: Duration) -> Option<String> {
         let q = json!({ "title": text, "options": ["Done", "I can't right now"], "handoff": true });
         let m = self.db.add_message(&bot.id, "bot", "", Some(&q), false, None);
         self.db.update_bot(&bot.id, BotPatch { unread: Some(true), ..Default::default() });
         let (tx, rx) = oneshot::channel();
         self.waiters.lock().unwrap().insert(m.id, tx);
         self.push_message(&m);
+        crate::push::notify(self, &bot.id, &format!("Needs you: {text}"));
         let answer = tokio::time::timeout(wait, rx).await.ok().and_then(Result::ok);
         if answer.is_none() {
             self.waiters.lock().unwrap().remove(&m.id);
@@ -355,7 +361,7 @@ impl App {
     // Approvals
 
     /// Checks one tool call. Err is what the Bot is told when it may not run.
-    pub async fn check(&self, bot: &Bot, tool: &str, input: &Value, wait: Duration) -> Result<(), &'static str> {
+    pub async fn check(self: &Arc<Self>, bot: &Bot, tool: &str, input: &Value, wait: Duration) -> Result<(), &'static str> {
         if bot.approvals == "off" {
             return Ok(());
         }
@@ -371,7 +377,7 @@ impl App {
 
     /// Shows an approval card and waits for the answer. `always` is the rule that
     /// "Always allow" saves.
-    pub async fn approve(&self, bot: &Bot, tool: &str, detail: &str, why: &str, always: Option<(&str, String)>, wait: Duration) -> Result<(), &'static str> {
+    pub async fn approve(self: &Arc<Self>, bot: &Bot, tool: &str, detail: &str, why: &str, always: Option<(&str, String)>, wait: Duration) -> Result<(), &'static str> {
         const LIMIT: usize = 6000;
         let long = detail.chars().count() > LIMIT;
         let shown = if long { format!("{}\n\n[Cut here. The full action is longer.]", detail.chars().take(LIMIT).collect::<String>()) } else { detail.to_string() };
@@ -391,6 +397,7 @@ impl App {
         let (tx, rx) = oneshot::channel();
         self.waiters.lock().unwrap().insert(m.id, tx);
         self.push_message(&m);
+        crate::push::notify(self, &bot.id, &format!("Needs your OK. {tool}: {detail}"));
         let _open = OpenCard { app: self, id: m.id };
         let answer = tokio::select! {
             a = tokio::time::timeout(wait, rx) => a.ok().and_then(Result::ok),

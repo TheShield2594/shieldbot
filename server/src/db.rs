@@ -5,6 +5,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::Serialize;
 use crate::approvals::Rule;
 use crate::connect::AppConn;
+use crate::push::Device;
 use serde_json::Value;
 use std::sync::Mutex;
 
@@ -175,7 +176,9 @@ impl Db {
             );
             CREATE TABLE IF NOT EXISTS rules (id TEXT PRIMARY KEY, kind TEXT NOT NULL, pattern TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS secrets (name TEXT PRIMARY KEY, note TEXT NOT NULL, data BLOB NOT NULL);
-            CREATE TABLE IF NOT EXISTS apps (name TEXT PRIMARY KEY, url TEXT NOT NULL, secret TEXT);",
+            CREATE TABLE IF NOT EXISTS apps (name TEXT PRIMARY KEY, url TEXT NOT NULL, secret TEXT);
+            CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS devices (endpoint TEXT PRIMARY KEY, key BLOB NOT NULL, auth BLOB NOT NULL, origin TEXT NOT NULL);",
         )?;
         // Added after the first release; fails harmlessly if it already exists.
         let _ = c.execute("ALTER TABLE messages ADD COLUMN from_bot TEXT", []);
@@ -388,6 +391,34 @@ impl Db {
 
     pub fn delete_secret(&self, name: &str) {
         self.c().execute("DELETE FROM secrets WHERE name = ?", [name]).unwrap();
+    }
+
+    // Small server-wide values
+
+    pub fn value(&self, key: &str) -> Option<String> {
+        self.c().query_row("SELECT value FROM kv WHERE key = ?", [key], |r| r.get(0)).optional().ok().flatten()
+    }
+
+    pub fn set_value(&self, key: &str, value: &str) {
+        self.c().execute("INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)", [key, value]).unwrap();
+    }
+
+    // Devices that get notifications
+
+    pub fn devices(&self) -> Vec<Device> {
+        let c = self.c();
+        let mut s = c.prepare("SELECT endpoint, key, auth, origin FROM devices").unwrap();
+        s.query_map([], |r| Ok(Device { endpoint: r.get(0)?, key: r.get(1)?, auth: r.get(2)?, origin: r.get(3)? })).unwrap().filter_map(Result::ok).collect()
+    }
+
+    pub fn add_device(&self, d: &Device) {
+        self.c()
+            .execute("INSERT OR REPLACE INTO devices (endpoint, key, auth, origin) VALUES (?, ?, ?, ?)", params![d.endpoint, d.key, d.auth, d.origin])
+            .unwrap();
+    }
+
+    pub fn delete_device(&self, endpoint: &str) {
+        self.c().execute("DELETE FROM devices WHERE endpoint = ?", [endpoint]).unwrap();
     }
 
     // Apps

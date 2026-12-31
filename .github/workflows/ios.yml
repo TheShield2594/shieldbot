@@ -1,0 +1,18 @@
+# Checks that the iPhone app compiles. Signing and TestFlight happen on your Mac: docs/ios.md.
+name: iOS
+on:
+  push:
+    paths: ["ios/**", ".github/workflows/ios.yml"]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          for c in Debug Release; do
+            xcodebuild -project ios/SuperBot.xcodeproj -scheme SuperBot -configuration "$c" \
+              -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO -quiet build
+          done

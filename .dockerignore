@@ -4,3 +4,4 @@
 !Cargo.lock
 !server
 !web
+!deploy/docker/chromium-sandboxed

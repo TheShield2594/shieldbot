@@ -55,7 +55,7 @@ pub async fn hook(State(app): State<Arc<App>>, Path(id): Path<String>, h: Header
     let r = app.db.routine(&id).ok_or_else(denied)?;
     let key = r.hook_key.clone().ok_or_else(denied)?;
     let get = |k: &str| h.get(k).and_then(|v| v.to_str().ok()).unwrap_or("");
-    let bearer = get("authorization").strip_prefix("Bearer ").is_some_and(|t| crate::same(t.as_bytes(), key.as_bytes()));
+    let bearer = get("authorization").strip_prefix("Bearer ").is_some_and(|t| same(t.as_bytes(), key.as_bytes()));
     if !bearer && !signed(&key, get("x-hub-signature-256"), &body) {
         return Err(denied());
     }
@@ -85,8 +85,16 @@ fn mac(key: &str, data: &[u8]) -> Hmac<Sha256> {
 
 /// Each Bot's own API token, so the server knows which Bot is calling.
 pub fn bot_token(secret: &str, bot_id: &str) -> String {
-    let sig: String = mac(secret, bot_id.as_bytes()).finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect();
-    format!("{bot_id}.{sig}")
+    format!("{bot_id}.{}", mac_hex(secret, bot_id.as_bytes()))
+}
+
+pub fn mac_hex(key: &str, data: &[u8]) -> String {
+    mac(key, data).finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Constant-time comparison.
+pub fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 #[cfg(test)]

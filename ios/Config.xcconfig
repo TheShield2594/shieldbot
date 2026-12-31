@@ -1,0 +1,4 @@
+// Put your own values in ios/Local.xcconfig (not in git). See docs/ios.md.
+BUNDLE_ID = com.example.superbot
+TEAM_ID =
+#include? "Local.xcconfig"

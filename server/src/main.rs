@@ -6,18 +6,22 @@ mod approvals;
 mod connect;
 mod cron;
 mod db;
+mod login;
+mod push;
 mod runner;
 mod screen;
 mod vault;
 
 use axum::extract::{Path, Request, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, patch, post};
 use axum::{Extension, Json, Router};
+use connect::same;
 use db::{BotPatch, Db};
+use login::Login;
 use runner::{App, Config};
 use serde_json::{json, Value};
 use std::convert::Infallible;
@@ -29,7 +33,7 @@ use tokio_stream::StreamExt;
 
 type AppState = Arc<App>;
 
-static PASSWORD: OnceLock<String> = OnceLock::new();
+static LOGIN: OnceLock<Login> = OnceLock::new();
 static WEB_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
 
 const COLORS: [&str; 11] = ["#f5f5f5", "#9a6b3f", "#e5484d", "#e8702e", "#e9a23b", "#4cc06a", "#4fb5a5", "#3b82f6", "#8b5cf6", "#e64a9c", "#7a7a7a"];
@@ -68,9 +72,9 @@ fn main() {
             .is_ok_and(|_| reply.contains(" 200 "));
         std::process::exit(if ok { 0 } else { 1 });
     }
-    // Bots run as this same Linux user. Keep these two from them: out of their
+    // Bots run as this same Linux user. Keep these from them: out of their
     // environment, and out of /proc/<pid>/environ and debuggers.
-    let secrets = (env("AUTH_PASSWORD", ""), env("VAULT_KEY", ""));
+    let secrets = (env("AUTH_PASSWORD", ""), env("VAULT_KEY", ""), env("APNS_KEY", ""));
     #[cfg(target_os = "linux")]
     unsafe {
         libc::prctl(libc::PR_SET_DUMPABLE, 0);
@@ -79,11 +83,12 @@ fn main() {
     unsafe {
         std::env::remove_var("AUTH_PASSWORD");
         std::env::remove_var("VAULT_KEY");
+        std::env::remove_var("APNS_KEY");
     }
-    tokio::runtime::Runtime::new().expect("start runtime").block_on(serve(secrets.0, secrets.1));
+    tokio::runtime::Runtime::new().expect("start runtime").block_on(serve(secrets.0, secrets.1, secrets.2));
 }
 
-async fn serve(password: String, vault_key: String) {
+async fn serve(password: String, vault_key: String, apns_key: String) {
     let port: u16 = env("PORT", "3000").parse().expect("PORT must be a number");
     let host = env("HOST", "127.0.0.1");
     let default_harness = env("DEFAULT_HARNESS", "claude");
@@ -98,7 +103,7 @@ async fn serve(password: String, vault_key: String) {
     if password.is_empty() {
         println!("Warning: no AUTH_PASSWORD. Anyone on this machine, Bots included, can answer approval cards.");
     }
-    PASSWORD.set(password).unwrap();
+    let _ = LOGIN.set(Login::new(password));
     WEB_DIR.set(std::env::var("WEB_DIR").ok().map(PathBuf::from)).unwrap();
 
     let abs = |p: String| std::path::absolute(p).expect("bad path");
@@ -108,6 +113,10 @@ async fn serve(password: String, vault_key: String) {
     std::fs::create_dir_all(&workspace).expect("create WORKSPACE_DIR");
     let db = Db::open(&data_dir.join("app.sqlite")).expect("open database");
 
+    let apple = push::Apple::new(&apns_key, env("APNS_KEY_ID", ""), env("APNS_TEAM_ID", ""), env("APNS_TOPIC", "")).unwrap_or_else(|e| {
+        eprintln!("{e}. See docs/phone.md.");
+        std::process::exit(1);
+    });
     let screens = screen::Screens::from_env(data_dir.join("screens"));
     let app = App::new(db, Config {
         data_dir,
@@ -119,7 +128,7 @@ async fn serve(password: String, vault_key: String) {
         token_secret: random_bytes(24).iter().map(|x| format!("{x:02x}")).collect(),
         run_timeout: Duration::from_secs(60 * env("RUN_TIMEOUT_MINUTES", "60").parse::<u64>().unwrap_or(60)),
         default_harness,
-    }, vault::Vault::new(&vault_key), screens);
+    }, vault::Vault::new(&vault_key), apple, screens);
 
     // First start: create the primary Bot.
     if app.db.bots().is_empty() {
@@ -151,6 +160,8 @@ async fn serve(password: String, vault_key: String) {
         .route("/secrets/run", post(run_secret))
         .route("/apps", get(list_apps).post(set_app))
         .route("/apps/{name}", delete(delete_app))
+        .route("/push", get(push_key).post(push_on).delete(push_off))
+        .route("/push/test", post(push_test))
         .route("/skills", get(list_skills))
         .route("/skills/{name}", get(read_skill).delete(delete_skill))
         .route("/ask", post(ask))
@@ -158,8 +169,12 @@ async fn serve(password: String, vault_key: String) {
     let router = Router::new()
         .nest("/api", api)
         .route("/mcp/{name}", any(connect::proxy))
+        .route("/screen/{port}/", any(screen_proxy))
+        .route("/screen/{port}/{*path}", any(screen_proxy))
         .fallback(get(web))
         .layer(middleware::from_fn_with_state(app.clone(), auth))
+        .route("/login", post(log_in))
+        .route("/logout", post(log_out))
         .route("/hooks/{id}", post(connect::hook).layer(axum::extract::DefaultBodyLimit::max(1 << 20)))
         .route("/healthz", get(|| async { Json(json!({ "ok": true })) }))
         .with_state(app.clone());
@@ -220,7 +235,7 @@ fn not_found(what: &str) -> ApiError {
 
 type Res<T = Json<Value>> = Result<T, ApiError>;
 
-// Auth: browser login with AUTH_PASSWORD (any username), or a Bot's own token.
+// Auth: a login cookie, AUTH_PASSWORD as HTTP Basic (any username), or a Bot's own token.
 
 /// Which Bot is calling. Set only for a valid Bot token.
 #[derive(Clone)]
@@ -254,23 +269,36 @@ async fn auth(State(app): State<AppState>, mut req: Request, next: Next) -> Resp
         req.extensions_mut().insert(Caller(bot));
         return next.run(req).await;
     }
-    let h = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or("");
-    let password = PASSWORD.get().unwrap();
-    let ok = password.is_empty()
-        || h.strip_prefix("Basic ").and_then(base64_decode).is_some_and(|creds| {
-            let pass = creds.splitn(2, |b| *b == b':').nth(1).unwrap_or_default();
-            same(pass, password.as_bytes())
-        });
-    if ok {
-        next.run(req).await
-    } else {
-        (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "Basic realm=\"Bots\"")], "Login required").into_response()
+    let login = LOGIN.get().unwrap();
+    // The login page's own files hold nothing private.
+    let open = ["/styles.css", "/icon.png", "/manifest.webmanifest", "/sw.js"].contains(&req.uri().path());
+    if open || login.off() || login.has_session(req.headers(), db::now()) {
+        return next.run(req).await;
     }
+    // Scripts can send the password as HTTP Basic, with any username.
+    let basic = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|h| h.strip_prefix("Basic ")).and_then(base64_decode);
+    if let Some(creds) = basic {
+        let pass = creds.splitn(2, |b| *b == b':').nth(1).unwrap_or_default();
+        if login.try_password(pass).await {
+            return next.run(req).await;
+        }
+    }
+    if req.uri().path() == "/" {
+        return (StatusCode::UNAUTHORIZED, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], page("login.html")).into_response();
+    }
+    ApiError(StatusCode::UNAUTHORIZED, "Login required".into()).into_response()
 }
 
-/// Constant-time comparison.
-pub fn same(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0, |acc, (x, y)| acc | (x ^ y)) == 0
+async fn log_in(headers: HeaderMap, axum::Form(form): axum::Form<std::collections::HashMap<String, String>>) -> Response {
+    let login = LOGIN.get().unwrap();
+    if !login.try_password(form.get("password").map_or("", String::as_str).as_bytes()).await {
+        return axum::response::Redirect::to("/?wrong").into_response();
+    }
+    ([(header::SET_COOKIE, login.cookie(&headers, db::now()))], axum::response::Redirect::to("/")).into_response()
+}
+
+async fn log_out() -> Response {
+    ([(header::SET_COOKIE, LOGIN.get().unwrap().clear())], axum::response::Redirect::to("/")).into_response()
 }
 
 fn base64_decode(s: &str) -> Option<Vec<u8>> {
@@ -296,24 +324,37 @@ async fn web(uri: axum::http::Uri) -> Response {
         "/app.js" => "app.js",
         "/open-bot-avatar.js" => "open-bot-avatar.js",
         "/styles.css" => "styles.css",
+        "/sw.js" => "sw.js",
+        "/manifest.webmanifest" => "manifest.webmanifest",
+        "/icon.png" => {
+            let png: &[u8] = include_bytes!("../../web/icon.png");
+            return ([(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "max-age=86400")], png).into_response();
+        }
         _ => return (StatusCode::NOT_FOUND, "Not found").into_response(),
     };
     let kind = match file.rsplit('.').next() {
         Some("html") => "text/html; charset=utf-8",
+        Some("webmanifest") => "application/manifest+json",
         Some("js") => "text/javascript; charset=utf-8",
         _ => "text/css; charset=utf-8",
     };
-    let body = match WEB_DIR.get().unwrap() {
+    ([(header::CONTENT_TYPE, kind), (header::CACHE_CONTROL, "no-cache")], page(file)).into_response()
+}
+
+fn page(file: &str) -> String {
+    match WEB_DIR.get().unwrap() {
         Some(dir) => std::fs::read_to_string(dir.join(file)).unwrap_or_default(),
         None => match file {
+            "login.html" => include_str!("../../web/login.html"),
+            "sw.js" => include_str!("../../web/sw.js"),
+            "manifest.webmanifest" => include_str!("../../web/manifest.webmanifest"),
             "index.html" => include_str!("../../web/index.html"),
             "app.js" => include_str!("../../web/app.js"),
             "open-bot-avatar.js" => include_str!("../../web/open-bot-avatar.js"),
             _ => include_str!("../../web/styles.css"),
         }
         .to_string(),
-    };
-    ([(header::CONTENT_TYPE, kind), (header::CACHE_CONTROL, "no-cache")], body).into_response()
+    }
 }
 
 // Live updates: one Server-Sent Events stream with everything.
@@ -523,8 +564,34 @@ async fn screen_info(State(app): State<AppState>, Path(id): Path<String>) -> Res
     let screens = app.screens.as_ref().filter(|_| screen::on_path("voxl")).ok_or_else(off)?;
     let info = screens.ensure(&id, |b| app.is_running(b)).await;
     let info = info.ok_or_else(|| ApiError(StatusCode::SERVICE_UNAVAILABLE, "All screens are in use. Try again when a Bot finishes.".into()))?;
-    // The proxy in front serves /screen/<port>/ from that local voxl port.
     Ok(Json(json!({ "url": format!("/screen/{}/?token={}", info.port, info.token) })))
+}
+
+async fn screen_proxy(State(app): State<AppState>, req: Request) -> Result<Response, ApiError> {
+    let port = req.uri().path().split('/').nth(2).and_then(|p| p.parse::<u16>().ok());
+    let port = port.filter(|p| app.screens.as_ref().is_some_and(|s| s.owns_port(*p))).ok_or_else(|| not_found("Screen"))?;
+    screen::proxy(req, port).await.map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e))
+}
+
+// Notifications
+
+async fn push_key(State(app): State<AppState>) -> Json<Value> {
+    Json(json!({ "key": push::public_key(&app), "apns": app.apple.is_some() }))
+}
+
+async fn push_on(State(app): State<AppState>, Json(v): Json<Value>) -> Res {
+    app.db.add_device(&push::Device::from_json(&v).ok_or_else(|| bad("Not a valid push subscription"))?);
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn push_off(State(app): State<AppState>, Json(v): Json<Value>) -> Json<Value> {
+    let endpoint = push::Device::from_json(&v).map(|d| d.endpoint);
+    app.db.delete_device(endpoint.as_deref().or(v["endpoint"].as_str()).unwrap_or(""));
+    Json(json!({ "ok": true }))
+}
+
+async fn push_test(State(app): State<AppState>) -> Json<Value> {
+    Json(json!({ "sent": push::send(&app, "SuperBot", "Notifications work.", "").await }))
 }
 
 // A Bot hands its screen to the user: `botctl handoff`. Waits for "Done".
