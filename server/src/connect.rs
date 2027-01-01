@@ -102,7 +102,7 @@ pub async fn hook(State(app): State<Arc<App>>, Path(id): Path<String>, h: Header
     }
     let event = Some(get("x-github-event")).filter(|e| !e.is_empty()).map(|e| format!("Event: {e}\n")).unwrap_or_default();
     let data: String = String::from_utf8_lossy(&body).chars().take(20_000).collect();
-    app.fire(&r, Some(&format!("{event}{data}")));
+    app.fire(&r, Some(&format!("{event}{data}")), false);
     Ok("started")
 }
 

@@ -291,6 +291,10 @@ fn bubble(m: &Message) -> Option<String> {
     if q["approval"] == true || q["handoff"] == true {
         return None;
     }
+    if let Some(r) = q["routine"].as_object() {
+        let get = |k: &str| r[k].as_str().unwrap_or("");
+        return Some(format!("I suggest a routine: **{}** ({}). {}\n\nOpen SuperBot to add it.", get("name"), get("cron"), get("instruction")));
+    }
     let options: Vec<String> = q["options"].as_array().into_iter().flatten().filter_map(|o| Some(format!("- {}", o.as_str()?))).collect();
     Some(format!("{}\n\n**{}**\n{}", m.text, q["title"].as_str().unwrap_or(""), options.join("\n")).trim().to_string())
 }

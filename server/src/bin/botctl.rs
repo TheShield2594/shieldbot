@@ -9,6 +9,8 @@ const HELP: &str = r#"botctl: manage your routines (scheduled tasks).
 
   botctl routines                                  List your routines
   botctl routine add "<name>" "<cron>" "<what to do>"
+  botctl routine suggest "<name>" "<cron>" "<what to do>"
+                                                   Show the user a card to add it. Use this for your own ideas
   botctl routine webhook "<name>" "<what to do>"   Start it from an outside service instead
   botctl routine email "<name>" "<from>" "<what to do>" ["<subject has>"]
                                                    Start it when an email arrives. The user approves it first.
@@ -29,6 +31,7 @@ Cron has 5 fields in the server's local time: minute hour day month weekday.
   "0 9 * * 1-5"   weekdays at 09:00
   "*/15 * * * *"  every 15 minutes
 When a routine fires, you get "<what to do>" as a message and your reply goes to the user's chat.
+If a routine only watches for something, say so in "<what to do>". When there is nothing to report, the user sees nothing.
 Confirm the schedule with the user in plain words.
 
 A webhook routine gets the event's data with the message. The user finds its address and key in your
@@ -107,6 +110,10 @@ fn run(args: &[String]) -> Result<String, String> {
         ["routine", "add", name, cron, what] => {
             let body = format!("{{\"name\":{},\"cron\":{},\"instruction\":{}}}", json_str(name), json_str(cron), json_str(what));
             api("POST", &format!("/api/bots/{bot}/routines"), Some(body)).map(|_| format!("Added routine \"{name}\" ({cron})."))
+        }
+        ["routine", "suggest", name, cron, what] => {
+            let body = format!("{{\"name\":{},\"cron\":{},\"instruction\":{}}}", json_str(name), json_str(cron), json_str(what));
+            api("POST", "/api/suggest", Some(body)).map(|_| "The user has a card with Add and Dismiss. Don't add it yourself.".into())
         }
         ["routine", "webhook", name, what] => {
             let body = format!("{{\"name\":{},\"webhook\":true,\"instruction\":{}}}", json_str(name), json_str(what));

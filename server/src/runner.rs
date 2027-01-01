@@ -63,6 +63,8 @@ pub struct App {
     links: Mutex<HashMap<&'static str, String>>,
     pub places: crate::backup::Places,
     pub hub: crate::composio::Hub,
+    /// Apps whose sign-in just ended: (name, label). See watch.rs.
+    pub signed_out: Mutex<Vec<(String, String)>>,
     pub slack_changed: tokio::sync::Notify,
     pub mail_changed: tokio::sync::Notify,
     bots: Mutex<HashMap<String, BotState>>,
@@ -75,7 +77,7 @@ impl App {
     pub fn new(db: Db, cfg: Config, places: crate::backup::Places, vault: Option<Vault>, apple: Option<crate::push::Apple>, screens: Option<Screens>) -> Arc<App> {
         // No redirects: they could carry an app's token to another site.
         let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().expect("HTTP client");
-        Arc::new(App { db, cfg, places, vault, apple, http, tx: broadcast::channel(1024).0, screens, logins: Mutex::default(), renewing: Default::default(), links: Mutex::default(), hub: Default::default(), slack_changed: Default::default(), mail_changed: Default::default(), bots: Mutex::default(), waiters: Mutex::default(), closing: AtomicBool::new(false) })
+        Arc::new(App { db, cfg, places, vault, apple, http, tx: broadcast::channel(1024).0, screens, logins: Mutex::default(), renewing: Default::default(), links: Mutex::default(), hub: Default::default(), signed_out: Mutex::default(), slack_changed: Default::default(), mail_changed: Default::default(), bots: Mutex::default(), waiters: Mutex::default(), closing: AtomicBool::new(false) })
     }
 
     pub fn set_link(&self, name: &'static str, status: &str) {
@@ -212,9 +214,12 @@ impl App {
         }
         self.init_bot_files(&bot);
         self.db.set_status(msg.id, "running");
+        // Someone who runs a routine by hand wants to see an answer.
+        let quiet_ok = msg.role == "routine" && msg.via.is_none();
+        let before = self.db.last_id();
         let from = || msg.from_bot.as_deref().and_then(|id| self.db.bot(id)).map(|b| format!("{} (id {})", b.name, b.id)).unwrap_or("another Bot".into());
         let prompt = match msg.role.as_str() {
-            "routine" => format!("(Routine) {}", msg.text),
+            "routine" => format!("(Routine) {}{}", msg.text, if quiet_ok { QUIET_HINT } else { "" }),
             "peer" => format!("(Message from {}, another Bot. Your reply goes back to them, not the user.)\n\n{}", from(), msg.text),
             "reply" => format!("(Reply from {} to what you asked earlier. Tell the user what matters.)\n\n{}", from(), msg.text),
             _ => [msg.text.clone(), crate::files::prompt(self, &bot.id, &msg.files)].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n\n"),
@@ -255,12 +260,19 @@ impl App {
                 }
                 AgentEvent::TextDelta(t) => {
                     let draft = self.with_run(&id, |r| { r.draft.push_str(&t); r.draft.clone() });
+                    if quiet_ok && QUIET.starts_with(draft.trim()) {
+                        return;
+                    }
                     self.send(json!({ "type": "draft", "botId": id, "text": draft }));
                 }
                 AgentEvent::Text(t) => {
                     self.with_run(&id, |r| r.draft.clear());
                     replies += 1;
-                    self.say(&id, &t, false);
+                    match t.trim() == QUIET {
+                        true if quiet_ok => {}
+                        true if msg.role == "routine" => self.say(&id, "Nothing new to report.", false),
+                        _ => self.say(&id, &t, false),
+                    }
                 }
                 AgentEvent::Tool { name, detail } => {
                     let status = tool_label(&name, &detail);
@@ -273,7 +285,7 @@ impl App {
             timer.abort();
             // Done running. The stream may have ended without a final block: keep what was streamed.
             let draft = self.state().get_mut(&id).and_then(|s| s.run.take()).map(|r| r.draft).unwrap_or_default();
-            if !draft.trim().is_empty() {
+            if !draft.trim().is_empty() && !(quiet_ok && draft.trim() == QUIET) {
                 replies += 1;
                 self.say(&id, &draft, false);
             }
@@ -300,6 +312,11 @@ impl App {
                 }
                 _ if !errors.is_empty() => self.say(&id, &errors.join("\n\n"), true),
                 _ if replies == 0 => self.say(&id, "Done.", false),
+                // Nothing to report: the chat doesn't show that it ran.
+                _ if quiet_ok && self.db.replies_after(&id, before).is_empty() => {
+                    self.db.delete_message(msg.id);
+                    self.send(json!({ "type": "messageDeleted", "botId": id, "id": msg.id }));
+                }
                 _ => {}
             }
             return;
@@ -381,7 +398,7 @@ impl App {
     }
 
     /// Starts a routine now. `data` comes from outside (a webhook or an email), so it's marked as such.
-    pub fn fire(self: &Arc<Self>, r: &Routine, data: Option<&str>) {
+    pub fn fire(self: &Arc<Self>, r: &Routine, data: Option<&str>, by_hand: bool) {
         self.db.routine_ran(&r.id, crate::db::now());
         let mut text = format!("{}: {}", r.name, r.instruction);
         if let Some(d) = data {
@@ -391,7 +408,11 @@ impl App {
         }
         let msg = self.db.add_message(&r.bot_id, "routine", &text, None, false, Some("queued"));
         self.push_message(&msg);
-        self.enqueue(msg);
+        let via = by_hand.then(|| "app".to_string());
+        if let Some(v) = &via {
+            self.db.set_via(msg.id, v);
+        }
+        self.enqueue(Message { via, ..msg });
     }
 
     // Approvals
@@ -480,7 +501,7 @@ impl App {
     }
 
     /// Marks a card answered. -1 = expired.
-    fn close_card(&self, id: i64, picked: Value) {
+    pub fn close_card(&self, id: i64, picked: Value) {
         let Some(mut m) = self.db.message(id) else { return };
         let Some(q) = m.question.as_mut() else { return };
         q["picked"] = picked;
@@ -639,7 +660,7 @@ They talk to you in a chat app, like messaging a coworker. Finish work end to en
 - Reusable instructions, shared by all Bots, in {skills_dir}/<name>/SKILL.md. When a task matches one, read its file first and follow it.
 - When the user asks you to save a skill, write that file. Start it with `---`, `name: <name>`, `description: <when to use it, in one line>`, `---`. Then: inputs, steps, how to check the result, and what needs approval. Never put passwords in it.
 {skills}
-{approvals}{vault}{apps}{screen}
+{approvals}{vault}{apps}{screen}{initiative}
 ## Style
 - Reply like a teammate in chat: short, plain English. Markdown is fine.
 - Each separate text block you write is shown as its own chat bubble. Before long work, send a one-line heads-up.
@@ -661,6 +682,7 @@ Current time: {now}."#,
             skills_dir = self.skills_dir().display(),
             apps = if self.vault.is_some() { apps_prompt(&crate::composio::names(self).join(", ")) } else { String::new() },
             screen = if self.screens.is_some() { screen_prompt(&self.cfg.bin_dir.join("botctl").display().to_string()) } else { String::new() },
+            initiative = if bot.primary { initiative_prompt(&self.cfg.bin_dir.join("botctl").display().to_string(), &self.db.turned_down(&bot.id)) } else { String::new() },
             user = self.cfg.user_name,
             ws = self.cfg.workspace.display(),
             mem_path = self.memory_file(&bot.id).display(),
@@ -685,6 +707,22 @@ impl Drop for OpenCard<'_> {
             self.app.close_card(self.id, json!(-1));
         }
     }
+}
+
+/// A routine's whole reply when there is nothing to report.
+const QUIET: &str = "[quiet]";
+const QUIET_HINT: &str = "\n\n(If this routine is only meant to tell the user about something new or important, and there is nothing, reply with exactly [quiet] and no other text. They then see nothing. Otherwise report as usual.)";
+
+fn initiative_prompt(botctl: &str, no: &[String]) -> String {
+    let no = if no.is_empty() { String::new() } else { format!("\n- The user turned these down. Don't suggest them again: {}.", no.join(", ")) };
+    format!(
+        r#"
+## Initiative
+- When you see work you could take over, offer it in one line, after you have answered what they asked. One offer at a time.
+- When they ask for the same thing again and again, suggest a routine: `{botctl} routine suggest "<name>" "<cron>" "<what to do>"`. They get a card with Add and Dismiss. Check `{botctl} routines` first, so you don't suggest one they have.
+- Offer first. Don't start extra work or add a routine without their yes.{no}
+"#
+    )
 }
 
 const APPROVALS_PROMPT: &str = r#"

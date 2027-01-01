@@ -176,6 +176,26 @@ function renderSidebar() {
   syncAvatars();
 }
 
+/** A routine's schedule in words. Unusual ones stay as they are. */
+function cronText(cron) {
+  const [min, hour, dom, mon, dow] = cron.split(/\s+/);
+  const num = (x) => /^\d+$/.test(x);
+  const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+  if (mon !== "*") return cron;
+  if (hour === "*" && dom === "*" && dow === "*") {
+    if (min === "*") return "Every minute";
+    if (/^\*\/\d+$/.test(min)) return `Every ${min.slice(2)} minutes`;
+    if (num(min)) return `Every hour at :${min.padStart(2, "0")}`;
+  }
+  if (!num(min) || !hour.split(",").every(num)) return cron;
+  const at = hour.split(",").map((h) => new Date(2000, 0, 1, h, min).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })).join(" and ");
+  if (dom === "*" && dow === "*") return `Every day at ${at}`;
+  if (dom === "*" && dow === "1-5") return `Weekdays at ${at}`;
+  if (dom === "*" && dow.split(",").every((d) => num(d) && d < 8)) return `${dow.split(",").map((d) => DAYS[d]).join(", ")} at ${at}`;
+  if (dow === "*" && num(dom)) return `Day ${dom} of each month at ${at}`;
+  return cron;
+}
+
 // Chat
 const ACTIONS = `<div class="actions">
   <button title="Copy" data-act="copy"><svg viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3"/></svg></button>
@@ -211,6 +231,7 @@ function renderMessage(m, prev) {
     out += `<div class="msg-row bot"><div class="bubble question ${q.picked != null ? "answered" : ""}" data-id="${m.id}">
       <h4>${esc(q.title)}</h4>
       ${q.approval ? `<div class="from">${esc(q.tool)}</div><pre><code>${esc(q.detail)}</code></pre>` : ""}
+      ${q.routine ? `<div><b>${esc(q.routine.name)}</b><div class="from">${esc(cronText(q.routine.cron))}</div><p>${esc(q.routine.instruction).replace(/\n/g, "<br>")}</p></div>` : ""}
       ${q.picked === -1 ? `<div class="from">Expired. It didn't run.</div>` : ""}
       ${q.handoff && q.picked == null ? `<button class="open-screen">Open screen</button>` : ""}
       ${q.options.map((o, k) => `<button class="option ${q.picked === k ? "picked" : ""}" data-k="${k}">
@@ -535,6 +556,8 @@ function connect() {
       const list = messages[e.message.botId];
       const i = list?.findIndex((m) => m.id === e.message.id) ?? -1;
       if (i >= 0) list[i] = e.message;
+    } else if (e.type === "messageDeleted") {
+      if (messages[e.botId]) messages[e.botId] = messages[e.botId].filter((m) => m.id !== e.id);
     } else if (e.type === "bot") {
       upsertBot(e.bot);
     } else if (e.type === "apps") {
@@ -608,7 +631,7 @@ $("messages").addEventListener("click", (e) => {
   if (!m || m.question.picked != null) return;
   m.question.picked = +opt.dataset.k;
   render(true);
-  sendText(m.question.options[m.question.picked], { messageId: m.id, option: m.question.picked });
+  sendText(m.question.options[m.question.picked], { messageId: m.id, option: m.question.picked }).then((ok) => { if (ok && m.question.routine && details.open) openDetails(); });
 });
 
 $("composer").addEventListener("submit", (e) => {
@@ -703,14 +726,22 @@ const ICONS = {
   chevron: '<svg viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg>',
   trash: '<svg viewBox="0 0 24 24"><path d="M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12"/></svg>',
 };
+const CHECK_IN = {
+  name: "Daily check-in",
+  cron: "3 8 * * *",
+  instruction: `Look for one useful thing to tell or offer me. Use your memory, our recent chat, and connected apps like mail and calendar. Only read, change nothing.
+Good reasons: something today needs preparing, someone is waiting for my answer, something I promised is due, or I keep asking for the same thing and a routine could do it.
+Offer, don't start the work yet. Don't repeat earlier check-ins. This is only for things worth my time.`,
+};
 const details = { open: false, tab: "activity", routines: [] };
 
 async function openDetails() {
   details.open = true;
   if (!$("screen").hidden) closeScreen(); // one right-hand panel at a time
   details.routines = [];
+  details.loaded = false;
   renderDetails();
-  try { details.routines = await api("GET", `/api/bots/${activeId}/routines`); } catch {}
+  try { details.routines = await api("GET", `/api/bots/${activeId}/routines`); details.loaded = true; } catch {}
   renderDetails();
 }
 function closeDetails() { details.open = false; renderDetails(); }
@@ -722,14 +753,16 @@ function renderDetails() {
   if (el.hidden) { el.innerHTML = ""; syncAvatars(); return; }
   const toggle = (on, attrs) => `<button type="button" class="switch ${on ? "on" : ""}" ${attrs}><span></span></button>`;
   const routines = details.routines.length
-    ? details.routines.map((r) => `<div class="d-item"><div class="d-text"><div>${esc(r.name)}</div><div class="d-sub">${r.webhook ? "When its webhook is called" : r.mail_from ? `When mail arrives from ${r.mail_from === "*" ? "anyone" : esc(r.mail_from)}${r.mail_subject ? `, about "${esc(r.mail_subject)}"` : ""}` : esc(r.cron)}</div></div>
+    ? details.routines.map((r) => `<div class="d-item"><div class="d-text"><div>${esc(r.name)}</div><div class="d-sub">${r.webhook ? "When its webhook is called" : r.mail_from ? `When mail arrives from ${r.mail_from === "*" ? "anyone" : esc(r.mail_from)}${r.mail_subject ? `, about "${esc(r.mail_subject)}"` : ""}` : esc(cronText(r.cron))}${r.last_run_at ? ` · Last ran ${when(r.last_run_at)}` : ""}</div></div>
         ${r.webhook ? `<button type="button" class="d-mini" data-hook="${r.id}">Address</button>` : ""}
         <button type="button" class="d-mini" data-run="${r.id}" title="Run it now">Run</button>
+        <button type="button" class="d-mini" data-unroutine="${r.id}" title="Delete this routine">Delete</button>
         ${toggle(r.enabled, `data-routine="${r.id}" title="${r.enabled ? "Pause" : "Resume"}"`)}</div>`).join("")
     : `<div class="d-item d-empty">No routines yet.</div>`;
   const activity = `
     <div class="d-section"><span>Suggested</span></div>
     <div class="d-card">
+      ${b.primary && details.loaded && !details.routines.some((r) => r.name === CHECK_IN.name) ? `<button class="d-item d-link" id="d-checkin">${ICONS.clock}<span>Check in with me every day</span>${ICONS.chevron}</button>` : ""}
       <button class="d-item d-link" data-prefill="Set up a routine to ">${ICONS.clock}<span>Create a routine</span>${ICONS.chevron}</button>
       <button class="d-item d-link" data-prefill="Your job: ">${ICONS.job}<span>Give it a job</span>${ICONS.chevron}</button>
     </div>
@@ -782,6 +815,16 @@ $("details").addEventListener("click", async (e) => {
   if (t.dataset.color) return patchBot({ color: t.dataset.color });
   if (t.id === "d-hide") return patchBot({ hidden: !bot(activeId).hidden });
   if (t.dataset.run) return void api("POST", `/api/routines/${t.dataset.run}/run`).catch((err) => alert(err.message));
+  if (t.id === "d-checkin") {
+    if (!confirm("Every day at 8:03 your main Bot looks through what it can read, and writes only if something is worth your time. Each check uses your AI plan. Turn it on?")) return;
+    try { await api("POST", `/api/bots/${activeId}/routines`, CHECK_IN); } catch (err) { alert(err.message); }
+    return openDetails();
+  }
+  if (t.dataset.unroutine) {
+    const r = details.routines.find((x) => x.id === t.dataset.unroutine);
+    if (confirm(`Delete the routine "${r.name}"?`)) try { await api("DELETE", `/api/routines/${r.id}`); } catch (err) { alert(err.message); }
+    return openDetails();
+  }
   if (t.dataset.hook) {
     try {
       const h = await api("GET", `/api/routines/${t.dataset.hook}/hook`);

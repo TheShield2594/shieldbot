@@ -64,7 +64,7 @@ pub fn start(app: Arc<App>) {
                 if !r.enabled || r.last_run_at.is_some_and(|t| t / 60_000 == minute) || !matches(&r.cron, &now) {
                     continue;
                 }
-                app.fire(&r, None);
+                app.fire(&r, None, false);
             }
         }
     });

@@ -18,6 +18,7 @@ mod runner;
 mod screen;
 mod slack;
 mod vault;
+mod watch;
 
 use axum::extract::{Path, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -171,6 +172,7 @@ async fn serve(places: backup::Places, password: String, vault_key: String, apns
         .route("/bots/{id}/files", post(upload).layer(axum::extract::DefaultBodyLimit::disable()))
         .route("/bots/{id}/files/{file}", get(file))
         .route("/share", post(share))
+        .route("/suggest", post(suggest))
         .route("/search", get(search))
         .route("/backup", get(backup_status))
         .route("/backup/download", get(backup_download))
@@ -223,6 +225,7 @@ async fn serve(places: backup::Places, password: String, vault_key: String, apns
     cron::start(app.clone());
     mail::start(app.clone());
     slack::start(app.clone());
+    watch::start(app.clone());
     backup::start(app.clone(), env("BACKUP_KEEP", "7").parse().unwrap_or(7));
     if app.screens.is_some() {
         let app = app.clone();
@@ -293,7 +296,7 @@ fn bot_may(app: &App, bot: &db::Bot, method: &str, path: &str) -> bool {
         ("GET", ["api", "bots" | "secrets"]) => true,
         ("GET" | "POST", ["api", "bots", id, "routines"]) | ("POST", ["api", "bots", id, "files"]) => *id == bot.id,
         ("PATCH" | "DELETE", ["api", "routines", id]) | ("POST", ["api", "routines", id, "run"]) => own(id),
-        ("POST", ["api", "ask" | "handoff" | "guard" | "approve" | "share"] | ["api", "secrets", "run"]) => true,
+        ("POST", ["api", "ask" | "handoff" | "guard" | "approve" | "share" | "suggest"] | ["api", "secrets", "run"]) => true,
         (_, ["mcp", _]) => true,
         _ => false,
     }
@@ -614,6 +617,21 @@ async fn send_message(State(app): State<AppState>, Path(id): Path<String>, Json(
         if !app.answer_approval(&m, option) {
             return Err(ApiError(StatusCode::CONFLICT, "This card has expired. Ask the Bot to try again.".into()));
         }
+        return Ok((StatusCode::ACCEPTED, Json(json!({ "ok": true }))));
+    }
+    // Answering a suggested routine: add it, or don't. Not a chat message either.
+    if let Some(m) = v["answer"]["messageId"].as_i64().and_then(|mid| app.db.message(mid)).filter(|m| m.bot_id == id)
+        && let Some(q) = m.question.as_ref().filter(|q| q["routine"].is_object())
+    {
+        let option = v["answer"]["option"].as_u64().filter(|o| *o < 2).ok_or_else(|| bad("Unknown option"))?;
+        if !q["picked"].is_null() {
+            return Err(ApiError(StatusCode::CONFLICT, "You already answered this.".into()));
+        }
+        let get = |k: &str| q["routine"][k].as_str().unwrap_or("");
+        if option == 0 {
+            app.db.add_routine(&id, get("name"), get("cron"), get("instruction"), None);
+        }
+        app.close_card(m.id, json!(option));
         return Ok((StatusCode::ACCEPTED, Json(json!({ "ok": true }))));
     }
     // Answering a choice card: remember which option was picked.
@@ -1053,6 +1071,31 @@ async fn create_routine(State(app): State<AppState>, Path(id): Path<String>, cal
     Ok((StatusCode::CREATED, Json(json!(app.db.add_routine(&id, name, cron_expr, instruction, key.as_deref())))))
 }
 
+/// `botctl routine suggest`: a card the user can add with one tap. The Bot doesn't wait for it.
+async fn suggest(State(app): State<AppState>, caller: Option<Extension<Caller>>, Json(v): Json<Value>) -> Res {
+    let bot = calling(caller)?;
+    let field = |k: &str, max: usize| v[k].as_str().map(str::trim).filter(|s| !s.is_empty() && s.chars().count() <= max);
+    let (Some(name), Some(cron_expr), Some(instruction)) = (field("name", 100), field("cron", 100), field("instruction", 4000)) else {
+        return Err(bad("name, cron, and instruction are required"));
+    };
+    cron::parse(cron_expr).map_err(bad)?;
+    let same = |n: &str| n.eq_ignore_ascii_case(name);
+    if app.db.routines(Some(&bot.id)).iter().any(|r| same(&r.name)) {
+        return Err(bad("You already have a routine with that name"));
+    }
+    if app.db.turned_down(&bot.id).iter().any(|n| same(n)) {
+        return Err(bad("The user turned this down before"));
+    }
+    if app.db.messages(&bot.id, i64::MAX, 30).iter().any(|m| m.question.as_ref().is_some_and(|q| q["routine"].is_object() && q["picked"].is_null())) {
+        return Err(bad("The user hasn't answered your last suggestion yet"));
+    }
+    let q = json!({ "title": "Add this routine?", "options": ["Add", "Dismiss"], "routine": { "name": name, "cron": cron_expr, "instruction": instruction } });
+    let m = app.db.add_message(&bot.id, "bot", "", Some(&q), false, None);
+    app.db.update_bot(&bot.id, BotPatch { unread: Some(true), ..Default::default() });
+    app.push_message(&m);
+    Ok(Json(json!({ "ok": true })))
+}
+
 async fn update_routine(State(app): State<AppState>, Path(id): Path<String>, Json(v): Json<Value>) -> Res {
     let r = app.db.routine(&id).ok_or_else(|| not_found("Routine"))?;
     let cron_expr = v["cron"].as_str();
@@ -1067,7 +1110,7 @@ async fn update_routine(State(app): State<AppState>, Path(id): Path<String>, Jso
 }
 
 async fn run_routine(State(app): State<AppState>, Path(id): Path<String>) -> Res {
-    app.fire(&app.db.routine(&id).ok_or_else(|| not_found("Routine"))?, None);
+    app.fire(&app.db.routine(&id).ok_or_else(|| not_found("Routine"))?, None, true);
     Ok(Json(json!({ "ok": true })))
 }
 

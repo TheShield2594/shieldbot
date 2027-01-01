@@ -47,7 +47,7 @@ pub struct Message {
     /// For "peer" and "reply" messages: the other Bot's id.
     #[serde(rename = "fromBot")]
     pub from_bot: Option<String>,
-    /// Where it came from and the answer goes, if not the web app. See slack.rs.
+    /// Where it came from and the answer goes, if not the web app. See slack.rs. "app" = a routine someone ran by hand.
     #[serde(skip)]
     pub via: Option<String>,
     #[serde(rename = "at")]
@@ -399,6 +399,17 @@ impl Db {
         let c = self.c();
         let mut s = c.prepare("SELECT * FROM messages WHERE bot_id = ? AND id > ? AND role = 'bot' ORDER BY id").unwrap();
         s.query_map(params![bot_id, after], message_row).unwrap().filter_map(Result::ok).collect()
+    }
+
+    pub fn delete_message(&self, id: i64) {
+        self.c().execute("DELETE FROM messages WHERE id = ?", [id]).unwrap();
+    }
+
+    /// Names of routines this Bot suggested and the user turned down, newest first.
+    pub fn turned_down(&self, bot_id: &str) -> Vec<String> {
+        let c = self.c();
+        let mut s = c.prepare("SELECT json_extract(question, '$.routine.name') FROM messages WHERE bot_id = ? AND question LIKE '%\"routine\":{%' AND json_extract(question, '$.picked') = 1 ORDER BY id DESC LIMIT 20").unwrap();
+        s.query_map([bot_id], |r| r.get(0)).unwrap().filter_map(Result::ok).collect()
     }
 
     pub fn set_status(&self, id: i64, status: &str) {

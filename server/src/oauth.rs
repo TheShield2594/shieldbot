@@ -49,6 +49,13 @@ pub fn forget(app: &App, name: &str) {
     app.db.delete_value(&key(name));
 }
 
+/// The app ended the sign-in. watch.rs tells the user.
+fn ended(app: &App, name: &str) {
+    forget(app, name);
+    let label = crate::directory::find(name).map_or(name, |e| e.title);
+    app.signed_out.lock().unwrap().push((name.into(), label.into()));
+}
+
 fn load(app: &App, name: &str) -> Option<Tokens> {
     let sealed = B64::decode_vec(&app.db.value(&key(name))?).ok()?;
     serde_json::from_str(&app.vault.as_ref()?.open(&key(name), &sealed)?).ok()
@@ -219,7 +226,7 @@ pub async fn token(app: &App, name: &str, stale: Option<&str>) -> Result<Option<
         return Ok(Some(t.access));
     }
     let Some(refresh) = &t.refresh else {
-        forget(app, name);
+        ended(app, name);
         return Ok(None);
     };
     match request(app, &t.client, &[("grant_type", "refresh_token"), ("refresh_token", refresh)]).await {
@@ -229,7 +236,7 @@ pub async fn token(app: &App, name: &str, stale: Option<&str>) -> Result<Option<
             Ok(Some(new.access))
         }
         Err(e) if e == REFUSED => {
-            forget(app, name);
+            ended(app, name);
             Ok(None)
         }
         Err(e) => Err(e),

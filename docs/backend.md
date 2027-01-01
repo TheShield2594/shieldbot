@@ -15,6 +15,9 @@ One Rust binary, `botd`. It serves the web app, stores everything in SQLite, and
 - **Files** in chat are kept in `DATA_DIR/files/<bot>/<id>/`, read-only. A Bot gets the path, which every harness can open. It sends one back with `botctl send`. Web pages from a Bot open in a sandbox without access to SuperBot.
 - **Search** is SQLite full-text search over all messages and file names.
 - **Routines** are cron schedules. Bots create them with the `botctl` CLI, which works from any harness's shell.
+- **Quiet routines**: a routine that only watches for something can answer `[quiet]`. Then the chat shows nothing. Run it by hand to get an answer anyway.
+- **Initiative**: the primary Bot offers work in chat and suggests routines with `botctl routine suggest`, a card with Add and Dismiss. It doesn't repeat what you turned down. It also tells you when an app signs you out, or when Slack or the mailbox has been down for an hour (`watch.rs`).
+- **Daily check-in**: an ordinary routine, off until you add it. Click the primary Bot's name, then **Check in with me every day**. Each run uses your AI plan.
 - **Bot to Bot**: a Bot runs `botctl ask "<Bot>" "<message>"`. The other Bot answers in its own chat and the reply prints back. If it takes over 9 minutes, the reply arrives later as a new message.
 - **Model and effort** are saved per Bot. The web app shows a faint picker above the input. Unset means the harness default.
 - **Choice cards**: a reply ending in a ` ```question ` JSON block becomes a multiple-choice card.
@@ -62,7 +65,7 @@ Settings are in [.env.example](../.env.example). Keep `botctl` next to `botd`: t
 All JSON. Browser auth: a cookie from `POST /login`. Scripts: HTTP Basic with any username and `AUTH_PASSWORD`. Each Bot has its own token, which only allows what `botctl` needs.
 
 - `GET /api/state`: user name, installed harnesses, all Bots
-- `GET /api/events`: SSE stream (`message`, `draft`, `status`, `bot`, `botDeleted`, `resync`)
+- `GET /api/events`: SSE stream (`message`, `messageUpdate`, `messageDeleted`, `draft`, `status`, `bot`, `botDeleted`, `resync`)
 - `POST /api/bots` `{name, harness?, model?, color?, shape?}`
 - `PATCH /api/bots/:id` `{name?, hidden?, harness?, model?, effort?, approvals?}`, `DELETE /api/bots/:id`
 - `GET /api/harnesses/:name/models`: models and reasoning efforts the harness offers (Claude Code: aliases; Codex: `codex debug models`; Pi: `pi --list-models`)
@@ -86,7 +89,7 @@ All JSON. Browser auth: a cookie from `POST /login`. Scripts: HTTP Basic with an
 - `GET|POST /api/secrets` `{name, value, note?}`, `DELETE /api/secrets/:name`. Values never come back out.
 - `GET|POST /api/apps` `{name, url, secret?}`, `DELETE /api/apps/:name`
 - `GET /api/skills`, `GET|DELETE /api/skills/:name`
-- Bots only: `POST /api/guard`, `/api/share`, `/api/approve`, `/api/ask`, `/api/handoff`, `/api/secrets/run`, and `/mcp/:app`
+- Bots only: `POST /api/guard`, `/api/share`, `/api/suggest`, `/api/approve`, `/api/ask`, `/api/handoff`, `/api/secrets/run`, and `/mcp/:app`
 - `POST /api/handoff` `{text}`: `botctl handoff`; waits for the user's answer
 
 ## Not built yet

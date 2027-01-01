@@ -130,7 +130,7 @@ fn deliver(app: &Arc<App>, raw: &[u8]) -> bool {
         return false;
     }
     for r in hits {
-        app.fire(&r, Some(&mail.text));
+        app.fire(&r, Some(&mail.text), false);
     }
     true
 }

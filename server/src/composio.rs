@@ -181,7 +181,12 @@ async fn accounts(app: &App, key: &str) -> Result<Vec<Connected>, Failed> {
 pub async fn refresh(app: &App) -> Result<(), String> {
     let _turn = app.hub.turn.lock().await;
     let Some(mut a) = load(app) else { return Ok(()) };
-    a.apps = accounts(app, &a.key).await?;
+    let now = accounts(app, &a.key).await?;
+    // Worked last time, and now the sign-in has ended.
+    for c in now.iter().filter(|c| !c.ok && a.apps.iter().any(|o| o.ok && o.slug == c.slug)) {
+        app.signed_out.lock().unwrap().push((c.slug.clone(), c.name.clone()));
+    }
+    a.apps = now;
     let path = format!("tool_router/session/{}", a.session);
     match call(app, &a.key, Method::PATCH, &path, &[], Some(json!({ "toolkits": { "enable": active(&a.apps) } }))).await {
         Ok(_) => {}
