@@ -37,9 +37,17 @@ pub struct RunInput {
     /// Reasoning effort, in the harness's own words (e.g. "high").
     pub effort: Option<String>,
     pub env: HashMap<String, String>,
+    /// `botctl`, when tool calls need checking. Before each one, the harness must run
+    /// `botctl guard` with the call as JSON on stdin. Exit 0 = run it; anything else = don't.
+    pub guard: Option<String>,
+    /// Connected apps: (name, MCP address). They take `Bearer $BOT_TOKEN`.
+    pub apps: Vec<(String, String)>,
     /// A private folder for this Bot's harness files.
     pub state_dir: PathBuf,
 }
+
+/// Where the harnesses keep their sessions, inside the home folder. For backups. Pi's are in `state_dir`.
+pub const SESSIONS: [&str; 2] = [".claude/projects", ".codex/sessions"];
 
 pub trait Adapter: Send {
     fn bin(&self) -> &'static str;
@@ -116,6 +124,9 @@ pub fn installed() -> Vec<&'static str> {
         })
         .collect()
 }
+
+/// Seconds a harness gives `botctl guard`. Longer than the server waits for the user.
+pub const GUARD_TIMEOUT: u64 = 1900;
 
 /// Why a run was cut short.
 pub type AbortReason = Option<&'static str>;
@@ -197,7 +208,7 @@ pub async fn run(
     }
 }
 
-fn kill_group(pid: u32, signal: &str) {
+pub fn kill_group(pid: u32, signal: &str) {
     let _ = std::process::Command::new("kill")
         .args([format!("-{signal}"), "--".into(), format!("-{pid}")])
         .stderr(Stdio::null())

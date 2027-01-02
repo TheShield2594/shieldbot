@@ -1,0 +1,41 @@
+# Setup: docs/docker.md
+# A second person gets their own copy: docs/docker.md#more-people
+name: superbot
+services:
+  superbot:
+    build:
+      context: .
+      # "chat" is smaller and has no Bot screens.
+      target: ${SUPERBOT_IMAGE:-full}
+    image: superbot:${SUPERBOT_IMAGE:-full}
+    restart: unless-stopped
+    env_file: ${ENV_FILE:-.env}
+    environment:
+      # Paths and ports inside the container. These win over .env.
+      HOST: 0.0.0.0
+      PORT: "3000"
+      DATA_DIR: /data
+      WORKSPACE_DIR: /workspace
+      # One a day. Set BACKUP_FOLDER to a folder on another disk: docs/backup.md
+      BACKUP_DIR: /backups
+      AGENT_BROWSER_SKILLS_DIR: /opt/computer/share/agent-browser-skills
+      AUTH_PASSWORD: ${AUTH_PASSWORD:?set AUTH_PASSWORD in .env}
+    ports:
+      # This machine only. Put an HTTPS proxy in front for remote access.
+      - "127.0.0.1:${PORT:-3000}:3000"
+    volumes:
+      - data:/data
+      - workspace:/workspace
+      - home:/home/bot
+      - ${BACKUP_FOLDER:-backups}:/backups
+    security_opt:
+      - no-new-privileges:true
+      # Docker's default rules, plus what Chromium needs for its own sandbox.
+      - seccomp=./deploy/docker/seccomp.json
+    # Chromium runs out of Docker's default 64 MB.
+    shm_size: 1gb
+volumes:
+  data:
+  workspace:
+  home:
+  backups:

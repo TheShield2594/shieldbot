@@ -18,6 +18,8 @@ Screens are work surfaces, not security boundaries. All Bots run as one Linux us
 
 ## Install
 
+Docker images include all of this. For a server without Docker:
+
 On Ubuntu 24.04 or later, as root:
 
 ```sh
@@ -30,15 +32,7 @@ The script also adds 4 GB of swap and earlyoom, which kills the biggest Chrome b
 
 ## Proxy
 
-The live view needs `/screen/<port>/` routed to that local voxl port. With Caddy:
-
-```
-@screen path_regexp screen ^/screen/(69[0-9][0-9])/
-handle @screen {
-	uri strip_prefix /screen/{re.screen.1}
-	reverse_proxy 127.0.0.1:{re.screen.1}
-}
-```
+`botd` passes `/screen/<port>/` through to that local voxl port, so your proxy needs no extra rule. An older Caddy rule for it still works.
 
 Ports are `6800 + SCREEN_BASE + slot`: 6901, 6902, ... by default. voxl checks its own token, so the route needs no extra login.
 

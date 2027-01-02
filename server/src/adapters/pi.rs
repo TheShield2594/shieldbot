@@ -2,7 +2,7 @@
 //! session dir, addressed by a fixed --session-id, so resuming is the same call.
 
 use super::{describe, new_uuid, output, str_of, Adapter, AgentEvent, ModelOption, RunInput};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 pub struct Pi;
 
@@ -25,6 +25,16 @@ impl Adapter for Pi {
         }
         if let Some(e) = &input.effort {
             a.extend(["--thinking".into(), e.clone()]);
+        }
+        // Pi has no hook or MCP flags, so a small extension adds both.
+        if input.guard.is_some() || !input.apps.is_empty() {
+            let file = input.state_dir.join("pi-superbot.js");
+            let config = json!({ "botctl": input.guard, "apps": input.apps });
+            if let Err(e) = std::fs::write(&file, include_str!("pi-superbot.js").replace("__CONFIG__", &config.to_string())) {
+                out.push(AgentEvent::Error(format!("Couldn't write Pi's extension: {e}")));
+                return vec!["--version".into()]; // never run without the check
+            }
+            a.extend(["--extension".into(), file.display().to_string()]);
         }
         // A leading "@" would make pi read a file, so pad it.
         let p = &input.prompt;

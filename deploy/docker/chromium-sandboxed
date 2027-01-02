@@ -1,0 +1,12 @@
+#!/bin/sh
+# Starts Chromium with its sandbox on. agent-browser adds --no-sandbox in containers; this drops it.
+if [ "${BROWSER_SANDBOX:-on}" = off ]; then exec /usr/bin/chromium "$@"; fi
+if ! unshare --user --map-root-user true 2>/dev/null; then
+  echo "This server blocks the browser's sandbox. See 'Browser sandbox' in docs/docker.md." >&2
+  exit 1
+fi
+for a in "$@"; do
+  shift
+  case "$a" in --no-sandbox | --disable-setuid-sandbox) ;; *) set -- "$@" "$a" ;; esac
+done
+exec /usr/bin/chromium "$@"

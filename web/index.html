@@ -2,9 +2,15 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <title>SuperBot</title>
   <link rel="stylesheet" href="styles.css" />
+  <link rel="manifest" href="manifest.webmanifest" />
+  <link rel="apple-touch-icon" href="icon.png" />
+  <link rel="icon" href="icon.png" />
+  <meta name="theme-color" content="#0d0d0d" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black" />
 </head>
 <body>
   <div class="app">
@@ -17,7 +23,7 @@
           <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
         </button>
       </div>
-      <input class="search" id="search" placeholder="Search Bots" hidden />
+      <input class="search" id="search" type="search" placeholder="Search Bots and messages" aria-label="Search Bots and messages" hidden />
 
       <button class="primary-bot" id="primary-bot"></button>
 
@@ -32,7 +38,7 @@
           <div class="me-avatar" id="me-avatar"></div>
           <span id="me-name"></span>
         </div>
-        <button class="icon-btn" title="Apps">
+        <button class="icon-btn" id="settings-btn" title="Settings">
           <svg viewBox="0 0 24 24"><rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><path d="M17 14v6M14 17h6"/></svg>
         </button>
       </div>
@@ -40,6 +46,9 @@
 
     <main class="chat">
       <header class="chat-header">
+        <button class="icon-btn back-btn" id="back-btn" title="All Bots">
+          <svg viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"/></svg>
+        </button>
         <div class="bot-pill" id="bot-pill"></div>
         <button class="share-btn screen-btn" id="screen-btn" title="Watch this Bot's screen">Screen</button>
         <button class="share-btn">Share</button>
@@ -52,17 +61,23 @@
       </button>
 
       <form class="composer" id="composer">
-        <button type="button" class="composer-plus" title="Attach">
+        <div class="attached" id="attached" hidden></div>
+        <input type="file" id="file-input" multiple hidden />
+        <button type="button" class="composer-plus" id="attach" title="Attach files">
           <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
         </button>
         <input id="input" autocomplete="off" />
-        <button type="button" class="composer-mic" title="Voice note">
+        <button type="button" class="composer-mic" id="mic" title="Speak" hidden>
           <svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21"/></svg>
         </button>
         <button type="submit" class="composer-voice" title="Send">
           <svg viewBox="0 0 24 24"><path d="M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4"/></svg>
         </button>
       </form>
+      <div class="voice-bar" id="voice-bar" hidden>
+        <button type="button" id="voice-state" title="Tap to interrupt" aria-live="polite"></button>
+        <button type="button" class="nb-btn" id="voice-end">End</button>
+      </div>
       <div class="footnote"><b>SuperBot</b> · open source, self-hosted</div>
 
       <div class="model-bar" id="model-bar" hidden>
@@ -88,6 +103,16 @@
       </div>
     </aside>
   </div>
+  <div class="viewer" id="viewer" hidden>
+    <div class="viewer-bar">
+      <span id="viewer-name"></span>
+      <a class="nb-btn" id="viewer-save">Save</a>
+      <button class="icon-btn" id="viewer-close" title="Close">
+        <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </div>
+    <div class="viewer-body" id="viewer-body"></div>
+  </div>
   <div class="modal-backdrop" id="nb" hidden>
     <form class="modal" id="nb-form" autocomplete="off">
       <div class="modal-head">
@@ -109,6 +134,39 @@
         <button type="submit" class="nb-btn primary" id="nb-create">Create</button>
       </div>
     </form>
+  </div>
+  <div class="modal-backdrop" id="mail" hidden>
+    <form class="modal mail-form" id="mail-form" autocomplete="off" aria-labelledby="mail-title">
+      <div class="modal-head">
+        <h3 id="mail-title">Edit email</h3>
+        <button type="button" class="modal-close" id="mail-close" title="Close">
+          <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </div>
+      <label>To <input id="mail-to" inputmode="email" autocapitalize="off" spellcheck="false" /></label>
+      <label>Cc <input id="mail-cc" inputmode="email" autocapitalize="off" spellcheck="false" /></label>
+      <label>Bcc <input id="mail-bcc" inputmode="email" autocapitalize="off" spellcheck="false" /></label>
+      <label>Subject <input id="mail-subject" /></label>
+      <label class="mail-text"><textarea id="mail-body" aria-label="Message" rows="12"></textarea></label>
+      <div class="mail-note" id="mail-note" hidden>This email has formatting. If you change the message, it's sent as plain text.</div>
+      <div class="nb-error" id="mail-error" role="alert" hidden></div>
+      <div class="modal-foot">
+        <button type="button" class="nb-btn" id="mail-cancel">Cancel</button>
+        <button type="submit" class="nb-btn primary" id="mail-send">Send</button>
+      </div>
+    </form>
+  </div>
+  <div class="modal-backdrop" id="settings" hidden>
+    <div class="modal">
+      <div class="modal-head">
+        <h3>Settings</h3>
+        <button type="button" class="modal-close" id="s-close" title="Close">
+          <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </div>
+      <div class="d-tabs" id="s-tabs"></div>
+      <div class="s-body" id="s-body"></div>
+    </div>
   </div>
   <script type="module" src="app.js"></script>
 </body>

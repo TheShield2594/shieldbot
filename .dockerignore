@@ -1,0 +1,7 @@
+# Only what the build needs. Keeps .env, data, and private notes out of the image.
+*
+!Cargo.toml
+!Cargo.lock
+!server
+!web
+!deploy/docker/chromium-sandboxed

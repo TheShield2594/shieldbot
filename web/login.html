@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>SuperBot</title>
+  <link rel="stylesheet" href="/styles.css" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="apple-touch-icon" href="/icon.png" />
+  <meta name="theme-color" content="#0d0d0d" />
+</head>
+<body>
+  <form class="login" method="post" action="/login">
+    <img src="/icon.png" alt="" width="96" height="96" />
+    <h1>SuperBot</h1>
+    <input type="text" name="username" value="me" autocomplete="username" hidden />
+    <input class="nb-input" type="password" name="password" placeholder="Password" aria-label="Password" autocomplete="current-password" autofocus required />
+    <div class="nb-error" id="wrong" role="alert" hidden>Wrong password. Try again.</div>
+    <button class="nb-btn primary">Log in</button>
+  </form>
+  <script>if (location.search === "?wrong") document.getElementById("wrong").hidden = false;</script>
+</body>
+</html>
