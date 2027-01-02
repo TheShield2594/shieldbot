@@ -438,3 +438,29 @@ span.s-logo { display: grid; place-items: center; background: #333; font-size: 1
 
 /* Routine schedules wrap, so they can be read in full */
 #details .d-sub { white-space: normal; }
+
+/* Emails a Bot wants to send */
+.mail { border: 1px solid #333; border-radius: 14px; margin: 4px 0 10px; overflow: hidden; }
+.mail-head { padding: 10px 14px; border-bottom: 1px solid #333; }
+.mail-head div { display: flex; gap: 10px; line-height: 1.6; }
+.mail-head span { flex: 0 0 58px; color: var(--text-dim); }
+.mail-head b { font-weight: 500; overflow-wrap: anywhere; min-width: 0; }
+.mail-body { padding: 12px 14px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 420px; overflow-y: auto; }
+.mail-other { padding: 8px 14px; border-top: 1px solid #333; color: var(--text-dim); font-size: 14px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 160px; overflow-y: auto; }
+.question summary { cursor: pointer; color: var(--text-dim); font-size: 14px; }
+.mail-edit { margin: 10px 0 4px; padding: 8px 20px; border: 1px solid #3a3a3a; border-radius: 999px; font-size: 15px; }
+.mail-edit:hover { background: #2a2a2a; }
+.mail-form label { display: flex; align-items: center; gap: 12px; padding: 0 32px; border-bottom: 1px solid #2c2c2c; color: var(--text-dim); font-size: 15px; }
+.mail-form label[hidden] { display: none; }
+.mail-form input, .mail-form textarea { flex: 1; min-width: 0; background: transparent; border: 0; outline: none; color: var(--text); font: inherit; font-size: 16px; padding: 12px 0; }
+.mail-form textarea { resize: vertical; line-height: 1.5; min-height: 160px; }
+.mail-form label:focus-within { border-bottom-color: #666; }
+.mail-note, .mail-form .nb-error { padding: 10px 32px 0; margin: 0; font-size: 14px; }
+.mail-note { color: var(--text-dim); }
+.mail-form .modal-foot { border-top: 0; position: sticky; bottom: 0; background: #1f1f1f; }
+#stop { flex-shrink: 0; white-space: nowrap; }
+@media (max-width: 720px) {
+  .mail-form textarea { height: 30vh; min-height: 120px; }
+  .mail-form .modal-head { padding: 16px 16px 14px 20px; }
+  .mail-form label, .mail-note, .mail-form .nb-error { padding-left: 20px; padding-right: 20px; }
+}

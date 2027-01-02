@@ -212,9 +212,23 @@ function when(ts) {
   return `${d.toLocaleDateString([], { month: "short", day: "numeric" })} ${time}`;
 }
 
+/** An email a Bot wants to send. */
+const MAIL_FIELDS = { to: "To", cc: "Cc", bcc: "Bcc", subject: "Subject" };
+function mailCard(q) {
+  const d = q.draft;
+  const rows = Object.entries(MAIL_FIELDS).filter(([k]) => d[k]).map(([k, label]) => `<div><span>${label}</span><b>${esc(d[k])}</b></div>`).join("");
+  return `<div class="mail">
+      <div class="mail-head">${rows}</div>
+      ${d.body != null ? `<div class="mail-body">${esc(d.body)}</div>` : ""}
+      ${d.other ? `<div class="mail-other">${esc(d.other)}</div>` : ""}
+    </div>
+    ${q.edited ? `<div class="from">You edited this email.</div>` : `<details><summary>What the Bot wrote, in full</summary><pre><code>${esc(q.detail)}</code></pre></details>`}
+    ${q.picked == null ? `<button class="mail-edit">Edit</button>` : ""}`;
+}
+
 function renderMessage(m, prev) {
   let out = !prev || m.at - prev.at > 30 * 60000 ? `<div class="timestamp">${when(m.at)}</div>` : "";
-  if (m.role === "routine") return out + `<div class="timestamp routine">Routine · ${esc(m.text.split("\n\n[webhook data ")[0])}</div>`;
+  if (m.role === "routine") return out + `<div class="timestamp routine">Routine · ${esc(m.text.split(/\n\n\[(?:webhook|outside) data /)[0])}</div>`;
   if (m.role === "peer" || m.role === "reply") {
     const who = bot(m.fromBot)?.name || "another Bot";
     const label = m.role === "peer" ? `From ${esc(who)}` : `Reply from ${esc(who)}`;
@@ -230,7 +244,7 @@ function renderMessage(m, prev) {
     const q = m.question;
     out += `<div class="msg-row bot"><div class="bubble question ${q.picked != null ? "answered" : ""}" data-id="${m.id}">
       <h4>${esc(q.title)}</h4>
-      ${q.approval ? `<div class="from">${esc(q.tool)}</div><pre><code>${esc(q.detail)}</code></pre>` : ""}
+      ${q.draft ? mailCard(q) : q.approval ? `<div class="from">${esc(q.tool)}</div><pre><code>${esc(q.detail)}</code></pre>` : ""}
       ${q.routine ? `<div><b>${esc(q.routine.name)}</b><div class="from">${esc(cronText(q.routine.cron))}</div><p>${esc(q.routine.instruction).replace(/\n/g, "<br>")}</p></div>` : ""}
       ${q.picked === -1 ? `<div class="from">Expired. It didn't run.</div>` : ""}
       ${q.handoff && q.picked == null ? `<button class="open-screen">Open screen</button>` : ""}
@@ -610,6 +624,51 @@ $("bot-list").addEventListener("click", (e) => {
   const row = e.target.closest(".bot-row");
   if (row) { setMobileChat(true); open(row.dataset.id); }
 });
+// The email editor. Outside the chat, so new messages don't disturb what you type.
+let mail = null; // { botId, m }
+function openMail(id) {
+  const m = messages[activeId]?.find((x) => x.id === id);
+  if (!m || m.question.picked != null) return;
+  const d = m.question.draft;
+  mail = { botId: activeId, m };
+  $("mail-title").textContent = d.save ? "Edit draft" : "Edit email";
+  $("mail-send").textContent = d.save ? "Save" : "Send";
+  for (const f of [...Object.keys(MAIL_FIELDS), "body"]) {
+    const el = $("mail-" + f);
+    el.value = d[f] ?? "";
+    el.closest("label").hidden = d[f] == null; // this tool has no place for it
+  }
+  $("mail-note").hidden = !d.html;
+  $("mail-error").hidden = true;
+  $("mail-send").disabled = false;
+  $("mail").hidden = false;
+  if (matchMedia("(hover: hover)").matches) $(d.body == null ? "mail-to" : "mail-body").focus();
+}
+function closeMail() {
+  const changed = [...Object.keys(MAIL_FIELDS), "body"].some((f) => $("mail-" + f).value !== (mail.m.question.draft[f] ?? "").replace(/\r\n?/g, "\n"));
+  if (changed && !confirm("Close without sending? Your changes will be lost.")) return;
+  $("mail").hidden = true;
+  mail = null;
+}
+$("mail-close").addEventListener("click", closeMail);
+$("mail-cancel").addEventListener("click", closeMail);
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && mail) closeMail(); });
+$("mail-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const draft = {};
+  for (const f of [...Object.keys(MAIL_FIELDS), "body"]) if (mail.m.question.draft[f] != null) draft[f] = $("mail-" + f).value;
+  $("mail-send").disabled = true;
+  try {
+    await api("POST", `/api/bots/${mail.botId}/messages`, { text: "Send", answer: { messageId: mail.m.id, option: 0, draft } });
+    $("mail").hidden = true;
+    mail = null;
+  } catch (err) {
+    $("mail-error").textContent = err.message;
+    $("mail-error").hidden = false;
+    $("mail-send").disabled = false;
+  }
+});
+
 $("primary-bot").addEventListener("click", () => { setMobileChat(true); open(primary()?.id); });
 $("back-btn").addEventListener("click", () => setMobileChat(false));
 
@@ -624,6 +683,7 @@ $("messages").addEventListener("click", (e) => {
   const file = e.target.closest("[data-file]");
   if (file) return openFile(file.dataset.bot, file.dataset.file);
   if (e.target.closest(".open-screen")) return void openScreen();
+  if (e.target.closest(".mail-edit")) return openMail(+e.target.closest(".question").dataset.id);
   const opt = e.target.closest(".option");
   if (!opt) return;
   const card = opt.closest(".question");

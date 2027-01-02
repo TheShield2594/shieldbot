@@ -15,6 +15,8 @@ pub struct Rule {
     pub pattern: String,
 }
 
+pub const APP_CHANGE: &str = "It may change something in a connected app.";
+
 pub const MODES: [&str; 3] = ["auto", "strict", "off"];
 
 pub struct Policy<'a> {
@@ -30,6 +32,8 @@ pub struct Policy<'a> {
 pub struct Action {
     pub tool: String,
     pub detail: String,
+    /// As the Bot sent it.
+    pub input: Value,
     shell: bool,
     /// Known to only read, or not. None = judge by the tool's name.
     reads: Option<bool>,
@@ -47,12 +51,12 @@ impl Action {
             Some(c) if shell || tool == "apply_patch" => c,
             _ => serde_json::to_string_pretty(input).unwrap_or_default(),
         };
-        Action { tool: tool.into(), detail, shell, reads: None }
+        Action { tool: tool.into(), detail, input: input.clone(), shell, reads: None }
     }
 
     /// An app's tool, when we know whether it only reads.
     pub fn app(tool: String, input: &Value, reads: bool) -> Action {
-        Action { tool, detail: serde_json::to_string_pretty(input).unwrap_or_default(), shell: false, reads: Some(reads) }
+        Action { tool, detail: serde_json::to_string_pretty(input).unwrap_or_default(), input: input.clone(), shell: false, reads: Some(reads) }
     }
 
     /// The tool's name without `mcp__<app>__`.
@@ -118,7 +122,7 @@ pub fn review(a: &Action, p: &Policy) -> Option<String> {
     let name = a.tool.to_lowercase();
     if a.is_app() {
         let reads = a.reads.unwrap_or_else(|| reads_by_name(&a.tool));
-        return (!reads || p.strict).then(|| "It may change something in a connected app.".into());
+        return (!reads || p.strict).then(|| APP_CHANGE.into());
     }
     if READ_TOOLS.contains(&name.as_str()) {
         return None;

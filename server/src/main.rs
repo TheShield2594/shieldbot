@@ -9,6 +9,7 @@ mod connect;
 mod cron;
 mod db;
 mod directory;
+mod draft;
 mod files;
 mod login;
 mod mail;
@@ -614,7 +615,12 @@ async fn send_message(State(app): State<AppState>, Path(id): Path<String>, Json(
         && let Some(q) = m.question.as_ref().filter(|q| q["approval"] == json!(true))
     {
         let option = v["answer"]["option"].as_u64().filter(|o| (*o as usize) < q["options"].as_array().map_or(0, Vec::len)).ok_or_else(|| bad("Unknown option"))?;
-        if !app.answer_approval(&m, option) {
+        // An email the user changed before sending it.
+        let edited = match &v["answer"]["draft"] {
+            c if c.is_object() && q["draft"].is_object() => Some(draft::edit(&q["draft"], c).map_err(bad)?),
+            _ => None,
+        };
+        if !app.answer_approval(&m, option, edited) {
             return Err(ApiError(StatusCode::CONFLICT, "This card has expired. Ask the Bot to try again.".into()));
         }
         return Ok((StatusCode::ACCEPTED, Json(json!({ "ok": true }))));
@@ -751,7 +757,7 @@ async fn approve(State(app): State<AppState>, caller: Option<Extension<Caller>>,
     let bot = calling(caller)?;
     let text = v["text"].as_str().map(str::trim).filter(|t| !t.is_empty()).ok_or_else(|| bad("Say what will happen"))?;
     if bot.approvals != "off" {
-        app.approve(&bot, "Bot's request", text, "", None, COMMAND_WAIT).await.map_err(denied)?;
+        app.approve(&bot, "Bot's request", text, "", None, None, COMMAND_WAIT).await.map_err(denied)?;
     }
     Ok("Approved.")
 }
@@ -813,7 +819,7 @@ async fn run_secret(State(app): State<AppState>, caller: Option<Extension<Caller
     let rule = format!("{tool}: {}", json!(cmd)); // the exact words, not just how they look joined
     let known = app.db.rules().iter().any(|r| r.kind == "exact" && r.pattern == rule);
     if bot.approvals != "off" && !known {
-        app.approve(&bot, &tool, &shown, "It uses a saved secret.", Some(("exact", vec![rule])), COMMAND_WAIT).await.map_err(denied)?;
+        app.approve(&bot, &tool, &shown, "It uses a saved secret.", Some(("exact", vec![rule])), None, COMMAND_WAIT).await.map_err(denied)?;
     }
     let cwd = v["cwd"].as_str().map(PathBuf::from).filter(|p| p.is_dir()).unwrap_or(app.cfg.workspace.clone());
     Ok(vault::run(&cmd, &cwd, app.bot_env(&bot.id).await, &secrets, COMMAND_WAIT).await)
@@ -1053,7 +1059,7 @@ async fn create_routine(State(app): State<AppState>, Path(id): Path<String>, cal
         if let Some(Extension(Caller(bot))) = caller.filter(|c| c.0.0.approvals != "off") {
             let about = if subject.is_empty() { String::new() } else { format!("\nSubject contains: {subject}") };
             let detail = format!("From: {from}{about}\nThen: {instruction}");
-            app.approve(&bot, "New email routine", &detail, "It gets a copy of every email that matches.", None, COMMAND_WAIT).await.map_err(denied)?;
+            app.approve(&bot, "New email routine", &detail, "It gets a copy of every email that matches.", None, None, COMMAND_WAIT).await.map_err(denied)?;
         }
         let r = app.db.add_mail_routine(&id, name, instruction, from, subject);
         app.mail_changed.notify_one();

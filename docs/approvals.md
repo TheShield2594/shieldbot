@@ -14,6 +14,12 @@ Each Bot has a mode (click its name, then **Settings**):
 
 Rules use `*` for anything, like `git push*` or `mcp__notion__*`. "Ask first" beats "Always allow". An allow rule covers one command, not a chain: `git status*` doesn't allow `git status; rm x`.
 
+### Emails
+
+An email from a connected app (Gmail, Outlook, Fastmail, and others) shows as an email. Press **Edit** to change the people, subject, or message, then **Send**. The Bot is told what you changed. **Always allow this tool** lets it send without asking, so you lose this step.
+
+Emails a Bot sends from a website can't be edited this way.
+
 ### Limits
 
 This is a guard rail, not a sandbox. It reads the command, so it can't see:

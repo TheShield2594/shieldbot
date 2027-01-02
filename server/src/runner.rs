@@ -65,6 +65,8 @@ pub struct App {
     pub hub: crate::composio::Hub,
     /// Apps whose sign-in just ended: (name, label). See watch.rs.
     pub signed_out: Mutex<Vec<(String, String)>>,
+    /// Emails the user approved in each Bot's current run. See draft.rs.
+    pub approved: Mutex<HashMap<String, Vec<crate::draft::Approved>>>,
     pub slack_changed: tokio::sync::Notify,
     pub mail_changed: tokio::sync::Notify,
     bots: Mutex<HashMap<String, BotState>>,
@@ -77,7 +79,7 @@ impl App {
     pub fn new(db: Db, cfg: Config, places: crate::backup::Places, vault: Option<Vault>, apple: Option<crate::push::Apple>, screens: Option<Screens>) -> Arc<App> {
         // No redirects: they could carry an app's token to another site.
         let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().expect("HTTP client");
-        Arc::new(App { db, cfg, places, vault, apple, http, tx: broadcast::channel(1024).0, screens, logins: Mutex::default(), renewing: Default::default(), links: Mutex::default(), hub: Default::default(), signed_out: Mutex::default(), slack_changed: Default::default(), mail_changed: Default::default(), bots: Mutex::default(), waiters: Mutex::default(), closing: AtomicBool::new(false) })
+        Arc::new(App { db, cfg, places, vault, apple, http, tx: broadcast::channel(1024).0, screens, logins: Mutex::default(), renewing: Default::default(), links: Mutex::default(), hub: Default::default(), signed_out: Mutex::default(), approved: Mutex::default(), slack_changed: Default::default(), mail_changed: Default::default(), bots: Mutex::default(), waiters: Mutex::default(), closing: AtomicBool::new(false) })
     }
 
     pub fn set_link(&self, name: &'static str, status: &str) {
@@ -225,6 +227,7 @@ impl App {
             _ => [msg.text.clone(), crate::files::prompt(self, &bot.id, &msg.files)].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n\n"),
         };
 
+        self.approved.lock().unwrap().remove(&bot.id);
         for attempt in 0..2 {
             let (abort_tx, abort_rx) = watch::channel(None);
             self.state().entry(bot.id.clone()).or_default().run =
@@ -420,6 +423,7 @@ impl App {
     /// Checks one tool call. Err is what the Bot is told when it may not run.
     pub async fn check(self: &Arc<Self>, bot: &Bot, tool: &str, input: &Value, wait: Duration) -> Result<(), &'static str> {
         if bot.approvals == "off" {
+            self.approved.lock().unwrap().remove(&bot.id);
             return Ok(());
         }
         let actions = match crate::composio::unpack(self, tool, input).await {
@@ -430,6 +434,29 @@ impl App {
         let open = [path(self.bot_dir(&bot.id)), path(self.user_file()), path(self.skills_dir()), path(crate::files::dir(self).join(&bot.id))];
         let policy = Policy { strict: bot.approvals == "strict", rules: &self.db.rules(), data_dir: &path(self.cfg.data_dir.clone()), open: &open };
         let asks: Vec<(&Action, String)> = actions.iter().filter_map(|a| approvals::review(a, &policy).map(|why| (a, why))).collect();
+        let emails: Vec<(&Action, Value)> = actions.iter().filter_map(|a| crate::draft::read(&a.tool, &a.input).map(|d| (a, d))).collect();
+        let keep = |was: &Value, now: Value| {
+            let mut all = self.approved.lock().unwrap();
+            let list = all.entry(bot.id.clone()).or_default();
+            list.retain(|(w, _)| w != was);
+            list.push((was.clone(), now));
+        };
+        let asking = |a: &Action| asks.iter().any(|(b, _)| std::ptr::eq(a, *b));
+        let mut draft = None;
+        for (a, d) in &emails {
+            match asking(a) {
+                true if asks.len() > 1 => return Err("Send each email in its own call, with nothing else in it, so the user can read and edit it."),
+                true => draft = Some((*a, d)),
+                false => keep(&a.input, a.input.clone()),
+            }
+        }
+        if let Some((a, d)) = draft {
+            let why = Some(asks[0].1.as_str()).filter(|w| *w != approvals::APP_CHANGE).unwrap_or("");
+            let (kind, pattern) = a.always();
+            let now = self.approve(bot, &a.label(), &a.detail, why, Some((kind, vec![pattern])), Some(d), wait).await?;
+            keep(&a.input, crate::draft::apply(&a.tool, &a.input, &now));
+            return Ok(());
+        }
         let (tool, detail, mut why, always) = match asks.as_slice() {
             [] => return Ok(()),
             [(a, why)] => {
@@ -446,23 +473,33 @@ impl App {
             }
         };
         why.dedup();
-        self.approve(bot, &tool, &detail, &why.join(" "), Some(always), wait).await
+        self.approve(bot, &tool, &detail, &why.join(" "), Some(always), None, wait).await.map(drop)
     }
 
     /// Shows an approval card and waits for the answer. `always` is the rule that
-    /// "Always allow" saves.
-    pub async fn approve(self: &Arc<Self>, bot: &Bot, tool: &str, detail: &str, why: &str, always: Option<(&str, Vec<String>)>, wait: Duration) -> Result<(), &'static str> {
+    /// "Always allow" saves. `draft` shows it as an email the user can edit; the answer is
+    /// the draft as they approved it.
+    pub async fn approve(self: &Arc<Self>, bot: &Bot, tool: &str, detail: &str, why: &str, always: Option<(&str, Vec<String>)>, draft: Option<&Value>, wait: Duration) -> Result<Value, &'static str> {
         const LIMIT: usize = 6000;
         let long = detail.chars().count() > LIMIT;
         let shown = if long { format!("{}\n\n[Cut here. The full action is longer.]", detail.chars().take(LIMIT).collect::<String>()) } else { detail.to_string() };
         // Don't offer to always allow something the user can't see all of.
         let always = always.filter(|_| !long);
-        let options = match &always {
+        let save = draft.is_some_and(|d| d["save"] == true);
+        let mut options = match &always {
             Some(("exact", _)) => vec!["Allow once", "Always allow exactly this", "Deny"],
             Some((_, tools)) => vec!["Allow once", if tools.len() == 1 { "Always allow this tool" } else { "Always allow these tools" }, "Deny"],
             None => vec!["Allow once", "Deny"],
         };
-        let q = json!({ "title": format!("Can I do this? {why}"), "options": options, "approval": true, "tool": tool, "detail": shown });
+        let mut title = "Can I do this?";
+        if draft.is_some() {
+            title = if save { "Save this draft?" } else { "Send this email?" };
+            options[0] = if save { "Save" } else { "Send" };
+        }
+        let mut q = json!({ "title": format!("{title} {why}").trim(), "options": options, "approval": true, "tool": tool, "detail": shown });
+        if let Some(d) = draft {
+            q["draft"] = d.clone();
+        }
         // The card closes when the task ends, however it ends.
         let Some(mut run) = self.state().get(&bot.id).and_then(|s| s.run.as_ref()).map(|r| r.abort.subscribe()) else {
             return Err("There is no running task to approve this for.");
@@ -472,7 +509,8 @@ impl App {
         let (tx, rx) = oneshot::channel();
         self.waiters.lock().unwrap().insert(m.id, tx);
         self.push_message(&m);
-        crate::push::notify(self, &bot.id, &format!("Needs your OK. {tool}: {detail}"));
+        let about = draft.map_or_else(|| format!("{tool}: {detail}"), |d| format!("{title} {}", crate::draft::text(d)));
+        crate::push::notify(self, &bot.id, &format!("Needs your OK. {about}"));
         if let Some(via) = self.with_run(&bot.id, |r| r.via.clone()) {
             crate::slack::card(self, &via, &m);
         }
@@ -487,15 +525,20 @@ impl App {
                 if let Some((kind, patterns)) = always.filter(|_| o.starts_with("Always")) {
                     patterns.iter().for_each(|p| self.db.add_rule(kind, p));
                 }
-                Ok(())
+                Ok(self.db.message(m.id).and_then(|m| m.question).map(|q| q["draft"].clone()).unwrap_or_default())
             }
             None => Err("The user hasn't answered, so this didn't run. Don't work around it. Stop and tell them in one line what you need."),
         }
     }
 
-    /// The user's answer to an approval card. False if the Bot stopped waiting.
-    pub fn answer_approval(&self, m: &Message, option: u64) -> bool {
+    /// The user's answer to an approval card, with the email if they changed it. False if the Bot stopped waiting.
+    pub fn answer_approval(&self, m: &Message, option: u64, edited: Option<Value>) -> bool {
         let Some(tx) = self.waiters.lock().unwrap().remove(&m.id) else { return false };
+        if let (Some(d), Some(mut q)) = (edited, m.question.clone()) {
+            q["edited"] = json!(d != q["draft"]);
+            q["draft"] = d;
+            self.db.set_question(m.id, &q);
+        }
         self.close_card(m.id, json!(option));
         tx.send(option.to_string()).is_ok()
     }
@@ -680,7 +723,7 @@ Current time: {now}."#,
             // Full path: some harnesses run commands in a login shell that resets PATH.
             botctl = self.cfg.bin_dir.join("botctl").display(),
             skills_dir = self.skills_dir().display(),
-            apps = if self.vault.is_some() { apps_prompt(&crate::composio::names(self).join(", ")) } else { String::new() },
+            apps = if self.vault.is_some() { apps_prompt(&crate::composio::names(self).join(", "), bot.approvals != "off") } else { String::new() },
             screen = if self.screens.is_some() { screen_prompt(&self.cfg.bin_dir.join("botctl").display().to_string()) } else { String::new() },
             initiative = if bot.primary { initiative_prompt(&self.cfg.bin_dir.join("botctl").display().to_string(), &self.db.turned_down(&bot.id)) } else { String::new() },
             user = self.cfg.user_name,
@@ -746,7 +789,8 @@ fn vault_prompt(botctl: &str, secrets: &str) -> String {
     )
 }
 
-fn apps_prompt(connected: &str) -> String {
+fn apps_prompt(connected: &str, asks: bool) -> String {
+    let mail = if asks { "\n- Email: call the app's send tool with the whole email, one email per call. The user gets a card where they can edit it, then send it or not. So don't show it in the chat first, and don't save a draft unless they ask for one." } else { "" };
     let hub = if connected.is_empty() {
         String::new()
     } else {
@@ -756,7 +800,7 @@ fn apps_prompt(connected: &str) -> String {
         r#"
 ## Connected apps
 {hub}- Prefer an app's tools over its website.
-- If the user needs an app like Gmail, Notion, or Trello that you have no tools for, give them this link with its name in lowercase: [Connect Trello](/?app=trello). It opens the app list. The app works from their next message.
+- If the user needs an app like Gmail, Notion, or Trello that you have no tools for, give them this link with its name in lowercase: [Connect Trello](/?app=trello). It opens the app list. The app works from their next message.{mail}
 "#
     )
 }

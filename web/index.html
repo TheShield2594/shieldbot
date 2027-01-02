@@ -135,6 +135,27 @@
       </div>
     </form>
   </div>
+  <div class="modal-backdrop" id="mail" hidden>
+    <form class="modal mail-form" id="mail-form" autocomplete="off" aria-labelledby="mail-title">
+      <div class="modal-head">
+        <h3 id="mail-title">Edit email</h3>
+        <button type="button" class="modal-close" id="mail-close" title="Close">
+          <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </div>
+      <label>To <input id="mail-to" inputmode="email" autocapitalize="off" spellcheck="false" /></label>
+      <label>Cc <input id="mail-cc" inputmode="email" autocapitalize="off" spellcheck="false" /></label>
+      <label>Bcc <input id="mail-bcc" inputmode="email" autocapitalize="off" spellcheck="false" /></label>
+      <label>Subject <input id="mail-subject" /></label>
+      <label class="mail-text"><textarea id="mail-body" aria-label="Message" rows="12"></textarea></label>
+      <div class="mail-note" id="mail-note" hidden>This email has formatting. If you change the message, it's sent as plain text.</div>
+      <div class="nb-error" id="mail-error" role="alert" hidden></div>
+      <div class="modal-foot">
+        <button type="button" class="nb-btn" id="mail-cancel">Cancel</button>
+        <button type="submit" class="nb-btn primary" id="mail-send">Send</button>
+      </div>
+    </form>
+  </div>
   <div class="modal-backdrop" id="settings" hidden>
     <div class="modal">
       <div class="modal-head">

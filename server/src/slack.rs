@@ -224,7 +224,7 @@ fn press(app: &Arc<App>, s: &Slack, p: &Value) {
     let Some(m) = app.db.message(id) else { return };
     let q = m.question.clone().unwrap_or_default();
     let Some(label) = q["options"][option as usize].as_str().filter(|_| q["approval"] == true) else { return };
-    let ok = app.answer_approval(&m, option);
+    let ok = app.answer_approval(&m, option, None);
     let result = if ok { format!("{}: {label}", q["tool"].as_str().unwrap_or("Action")) } else { "This card has expired.".into() };
     let body = json!({ "channel": p["container"]["channel_id"], "ts": p["container"]["message_ts"], "text": result, "blocks": [plain_block(&result)] });
     let (app, token) = (app.clone(), s.bot_token.clone());
@@ -303,8 +303,9 @@ fn bubble(m: &Message) -> Option<String> {
 pub fn card(app: &Arc<App>, via: &str, m: &Message) {
     let q = m.question.clone().unwrap_or_default();
     let get = |k: &str| q[k].as_str().unwrap_or("").to_string();
-    let title = format!("{} {}", get("title"), get("tool"));
-    let detail = get("detail");
+    let email = q["draft"].is_object();
+    let title = if email { get("title") } else { format!("{} {}", get("title"), get("tool")) };
+    let detail = if email { crate::draft::text(&q["draft"]) } else { get("detail") };
     if detail.chars().count() > 2500 {
         return tell(app, via, "I need your OK for something too long to show here. Open SuperBot to read it and answer.");
     }
@@ -314,6 +315,9 @@ pub fn card(app: &Arc<App>, via: &str, m: &Message) {
     let mut blocks = vec![plain_block(&title.chars().take(2900).collect::<String>())];
     if !detail.is_empty() {
         blocks.push(plain_block(&detail));
+    }
+    if email {
+        blocks.push(plain_block("To change it first, open SuperBot."));
     }
     blocks.push(json!({ "type": "actions", "elements": buttons }));
     post(app, via, json!({ "text": "I need your OK.", "blocks": blocks }));

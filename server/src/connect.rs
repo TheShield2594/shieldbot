@@ -6,7 +6,7 @@ use crate::ApiError;
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use hmac::{Hmac, KeyInit, Mac};
 use serde::Serialize;
 use sha2::Sha256;
@@ -34,6 +34,12 @@ pub async fn proxy(State(app): State<Arc<App>>, Path(name): Path<String>, req: R
     let bad = |m: String| ApiError(StatusCode::BAD_GATEWAY, m);
     let (parts, body) = req.into_parts();
     let body = axum::body::to_bytes(body, 10 << 20).await.map_err(|_| bad("Request is too large".into()))?;
+    // The user may have edited this email on its approval card.
+    let (body, note) = match parts.extensions.get::<crate::Caller>().map(|c| crate::draft::rewrite(&app, &c.0.id, &name, &body)) {
+        Some(Err(refusal)) => return Ok(axum::Json(refusal).into_response()),
+        Some(Ok(Some((new, note)))) => (Bytes::from(new), Some(note)),
+        _ => (body, None),
+    };
     let send = async |token: Option<&str>| {
         let mut out = app.http.request(parts.method.clone(), &conn.url).body(body.clone());
         for (k, v) in &parts.headers {
@@ -79,6 +85,11 @@ pub async fn proxy(State(app): State<Arc<App>>, Path(name): Path<String>, req: R
         if k == header::CONTENT_TYPE || k.as_str().starts_with("mcp-") {
             reply = reply.header(k, v);
         }
+    }
+    if let Some(note) = note {
+        let stream = res.headers().get(header::CONTENT_TYPE).is_some_and(|t| t.as_bytes().starts_with(b"text/event-stream"));
+        let text = res.text().await.map_err(|_| bad(format!("{name} got the email, but its answer was cut off. Check before sending it again.")))?;
+        return reply.body(Body::from(crate::draft::annotate(&text, stream, &note))).map_err(|e| bad(e.to_string()));
     }
     reply.body(Body::from_stream(res.bytes_stream())).map_err(|e| bad(e.to_string()))
 }
